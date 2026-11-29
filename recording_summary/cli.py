@@ -1,5 +1,6 @@
 """CLI entry point: argument parsing, user prompts, and main pipeline."""
 
+import glob
 import os
 import sys
 import argparse
@@ -175,6 +176,15 @@ def transcribe_audio(args, backend, api_key, audio_file, chunk_dir, work_dir,
     return api.transcribe_all(transcribe, chunks, chunk_dir), False
 
 
+def _remove_chunk_audio(chunk_dir):
+    """Delete the ``chunk_*`` audio files only; split_audio recreates them if a rerun needs them."""
+    for path in glob.glob(os.path.join(glob.escape(chunk_dir), "chunk_*")):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def main():
     _load_dotenv()
     args = parse_args()
@@ -295,8 +305,15 @@ def main():
 
         if not args.keep_chunks:
             import shutil
-            shutil.rmtree(chunk_dir, ignore_errors=True)
-            print("  Cleaned up chunk directory.")
+            if used_speakers:
+                # corrected_NNN.json hold speaker letters, not names: keeping them lets a
+                # rename in speakers.tsv be rerun without correcting every chunk again
+                _remove_chunk_audio(chunk_dir)
+                print("  已刪除音檔片段；保留 audio_chunks/corrected_NNN.json，"
+                      "改 speakers.tsv 的名字後重跑不必重新校正。")
+            else:
+                shutil.rmtree(chunk_dir, ignore_errors=True)
+                print("  Cleaned up chunk directory.")
 
     # ── Step 4: Summarize ──
     banner("Step 4 · Generate Summary")

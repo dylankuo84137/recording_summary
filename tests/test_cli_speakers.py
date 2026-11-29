@@ -90,6 +90,7 @@ class MainTest(unittest.TestCase):
              mock.patch.object(cli, "split_audio", side_effect=fake_split), \
              mock.patch.object(cli.speaker_pipeline, "transcribe_with_speakers",
                                **(tws or {"return_value": [(0.0, "說話者A：hi")]})), \
+             mock.patch.object(cli.api, "transcribe_all", return_value=[(0.0, "plain")]), \
              mock.patch.object(cli.agy, "generate_summary", return_value=summary) as gen, \
              mock.patch("builtins.input", side_effect=AssertionError("no prompt expected")), \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -122,7 +123,32 @@ class MainTest(unittest.TestCase):
         self.assertIs(gen.call_args.kwargs["speakers"], True)
         with open(os.path.join(self.dir, "summary.md")) as f:
             self.assertIn("pyannote on Colab*", f.read())
-        self.assertFalse(os.path.exists(chunk_dir))   # cleaned up as before
+        self.assertFalse(os.path.exists(os.path.join(chunk_dir, "chunk_000.m4a")))   # audio cleaned up
+
+    def test_speakers_run_keeps_corrections_and_deletes_only_chunk_audio(self):   # F2
+        def speaker_run(audio, chunks, chunk_dir, *args, **kwargs):
+            for i in (0, 1):
+                with open(os.path.join(chunk_dir, f"corrected_{i:03d}.json"), "w") as f:
+                    f.write("{}")
+            open(os.path.join(chunk_dir, "chunk_001.m4a"), "w").close()
+            return [(0.0, "說話者A：hi")]
+        code, out, _, _, chunk_dir = self.run_main("--speakers", tws={"side_effect": speaker_run})
+        self.assertIsNone(code)
+        self.assertEqual(sorted(os.listdir(chunk_dir)), ["corrected_000.json", "corrected_001.json"])
+        self.assertIn("corrected_NNN.json", out)
+        self.assertNotIn("Cleaned up chunk directory.", out)
+
+    def test_fallback_run_still_removes_the_whole_chunk_directory(self):   # F2
+        code, out, _, _, chunk_dir = self.run_main(
+            "--speakers", tws={"side_effect": colab.ColabError("x")})
+        self.assertIsNone(code)
+        self.assertFalse(os.path.exists(chunk_dir))
+        self.assertIn("  Cleaned up chunk directory.\n", out)
+
+    def test_keep_chunks_keeps_everything_in_speakers_mode(self):
+        code, _, _, _, chunk_dir = self.run_main("--speakers", "--keep-chunks")
+        self.assertIsNone(code)
+        self.assertEqual(os.listdir(chunk_dir), ["chunk_000.m4a"])
 
     def test_fallback_run_summarises_without_speaker_mode(self):
         code, _, _, gen, _ = self.run_main(

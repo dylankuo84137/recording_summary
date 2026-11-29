@@ -55,8 +55,8 @@ class TranscribeChunkTest(unittest.TestCase):
                                         "Recording Context: 教師會", ["Traditional Chinese"])
 
     def test_returns_structured_transcript_and_deletes_conversation(self):
-        fake = FakeAgy(agy_result("transcript", "[丁丁老師] 我們知道的故事嘛"))
-        self.assertEqual(self.run_chunk(fake), "[丁丁老師] 我們知道的故事嘛")
+        fake = FakeAgy(agy_result("transcript", "[阿明老師] 我們知道的故事嘛"))
+        self.assertEqual(self.run_chunk(fake), "[阿明老師] 我們知道的故事嘛")
         (cmd, kw), = fake.runs()
         prompt = cmd[cmd.index("-p") + 1]
         self.assertIn(self.chunk, prompt)

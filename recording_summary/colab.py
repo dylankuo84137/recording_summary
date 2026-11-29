@@ -474,6 +474,8 @@ class _Colab:
         try:
             self.cli("download", name, REMOTE_RESULT, part, timeout=STEP_TIMEOUT["download"])
             raw = _read_draft(part)
+            if duration > 0:
+                _record_local_length(raw, part, duration)
             try:
                 os.replace(part, draft_path)
             except OSError as e:
@@ -526,8 +528,9 @@ def _release_leftovers_only():
 def run_draft(audio_path, work_dir, prompt, gpu="T4", duration=0.0):
     """Return the raw Colab result ``{"meta", "segments", "turns"}`` for the whole recording.
 
-    Cached as ``work_dir/colab_draft.json``; a cached draft whose ``meta.audio_seconds`` differs
-    from ``duration`` by more than 2 s is stale and raises ``ColabError`` without starting a VM.
+    Cached as ``work_dir/colab_draft.json`` with ``duration`` (the local length) recorded as
+    ``meta.local_duration``; a cached draft whose recorded length differs from ``duration`` by
+    more than 2 s is stale and raises ``ColabError`` without starting a VM.
     Raises ``ColabError`` (reason in Chinese) when the draft cannot be produced, ``SystemExit``
     on SIGTERM/SIGHUP and ``KeyboardInterrupt`` on SIGINT; the VM this call started is released
     on every way out except SIGKILL.
@@ -537,13 +540,33 @@ def run_draft(audio_path, work_dir, prompt, gpu="T4", duration=0.0):
         return _run_draft(audio_path, work_dir, prompt, gpu, duration, kills)
 
 
-def _check_length(raw, duration):
-    """A cached draft of audio more than 2 s longer or shorter than this one is stale.
+def _record_local_length(raw, path, duration):
+    """Store the local length the draft was made for as ``meta.local_duration`` and rewrite ``path``.
 
-    Never redone automatically: a metadata quirk must not cost a VM run.
+    A cached rerun compares it with the same local measurement, never with the VM's decoded
+    ``audio_seconds``: ffprobe only estimates the length of some .aac / .mp3 files (minutes
+    off). ``speakers.draft_id`` hashes segments and turns only, so this does not change it.
     """
     meta = raw.get("meta")
-    cached = meta.get("audio_seconds") if isinstance(meta, dict) else None
+    if not isinstance(meta, dict):
+        meta = raw["meta"] = {}
+    meta["local_duration"] = round(float(duration), 2)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        raise ColabError(f"存不了 {DRAFT_FILE}：{e}") from None
+
+
+def _check_length(raw, duration):
+    """A cached draft made for audio more than 2 s longer or shorter than this one is stale.
+
+    Like with like: ``duration`` against the local length recorded at download time. A draft
+    without that record is not checked. Never redone automatically: a metadata quirk must not
+    cost a VM run.
+    """
+    meta = raw.get("meta")
+    cached = meta.get("local_duration") if isinstance(meta, dict) else None
     if not (duration > 0 and _number(cached)):
         return
     if abs(cached - duration) > LENGTH_TOLERANCE_SEC:

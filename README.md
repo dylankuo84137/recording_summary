@@ -158,9 +158,10 @@ Colab draft it was made from. Delete `colab_draft.json` to redo the Colab step: 
 then corrects every chunk again and, because a new draft can number the voices differently, moves the
 old table to `speakers.tsv.bak` (replacing an older one), proposes names again and asks you to confirm
 them again (exit 3 when stdin is not a terminal). A `speakers.tsv` without its sidecar is treated the same
-way. If the audio no longer matches the cached draft (lengths differ by more than 2 s), the Colab step
-stops with an error naming both lengths and the run falls back to plain transcription; it never starts a
-VM by itself for that, so delete `colab_draft.json` if the audio really changed.
+way. The draft also records the audio length measured locally when it was made (`meta.local_duration`);
+if this run's audio is more than 2 s longer or shorter, the Colab step stops with an error naming both
+lengths and the run falls back to plain transcription. It never starts a VM by itself for that, so delete
+`colab_draft.json` if the audio really changed.
 
 **Fallback.** If the Colab step fails (no token, no GPU available, a job error), the pipeline prints
 `⚠ Colab 分人失敗（<reason>），改用一般 agy 轉錄。` and carries on with the plain agy transcription,

@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from recording_summary import colab
+from recording_summary import colab, speakers
 
 FAKE_COLAB = "/fake/bin/colab"
 NOTICE = ("[colab] A new version of Colab CLI is available: 0.8.0 (current: 0.7.5)\n"
@@ -32,6 +32,11 @@ RESULT = {"meta": {"gpu": "Tesla T4", "audio_seconds": 600.0,
                    "timing": {"total": 222.8}},
           "segments": [{"start": 0.0, "end": 4.0, "text": "我們知道的故事嘛"}],
           "turns": [{"start": 0.0, "end": 4.2, "speaker": "SPEAKER_02"}]}
+
+
+def recorded(result, local):
+    """A fresh draft as run_draft caches it: the VM's result plus the local length it was made for."""
+    return dict(result, meta=dict(result["meta"], local_duration=local))
 
 
 def pkg_path(name):
@@ -315,7 +320,7 @@ class RunDraftTest(ColabCase):
     def test_stop_failure_still_unassigns_the_vm(self):
         self.fake.fail("stop")
         raw = self.run_draft()
-        self.assertEqual(raw, RESULT)
+        self.assertEqual(raw, recorded(RESULT, 600))
         self.assertNotIn("失敗（colab stop", self.out.getvalue())   # Minor 8: no doubled prefix
         self.assertEqual(self.fake.unassigned(), [NEW_VM])
         self.assertEqual(self.fake.server, set())
@@ -519,7 +524,7 @@ class RunDraftTest(ColabCase):
     def test_release_check_is_retried_after_a_transient_failure(self):      # F7
         self.fake.fail("stop")             # leave the release to the listing + unassign
         self.fake.during["stop"] = lambda: self.fake.flaky.update(list=1)
-        self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.run_draft(), recorded(RESULT, 600))
         self.assertEqual(self.sleep.call_args_list, [mock.call(5)])
         self.assertEqual(self.fake.unassigned(), [NEW_VM])
         self.assertEqual(self.fake.server, set())
@@ -528,7 +533,7 @@ class RunDraftTest(ColabCase):
     def test_release_check_backs_off_5s_then_15s(self):                     # F7
         self.fake.fail("stop")
         self.fake.during["stop"] = lambda: self.fake.flaky.update(unassign=2)
-        self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.run_draft(), recorded(RESULT, 600))
         self.assertEqual(self.sleep.call_args_list, [mock.call(5), mock.call(15)])
         self.assertEqual(self.fake.server, set())
         self.assertEqual(self.record(), [])
@@ -601,27 +606,49 @@ class RunDraftTest(ColabCase):
         self.assertEqual(self.run_draft(), RESULT)
         self.assertEqual(self.fake.calls, [])
 
-    def test_cached_draft_of_another_length_raises_without_starting_a_vm(self):   # F1
+    def write_cached(self, local=None, audio_seconds=600.0):
+        meta = dict(RESULT["meta"], audio_seconds=audio_seconds)
+        if local is not None:
+            meta["local_duration"] = local
+        raw = dict(RESULT, meta=meta)
         with open(self.draft_path(), "w", encoding="utf-8") as f:
-            json.dump(RESULT, f)                          # audio_seconds 600.0
+            json.dump(raw, f)
+        return raw
+
+    def test_fresh_draft_records_the_local_length_outside_the_fingerprint(self):   # R19
+        # The probe's ADTS .aac: ffprobe estimates 2394.5 s, the VM decodes 1800.1 s.
+        vm_result = dict(RESULT, meta=dict(RESULT["meta"], audio_seconds=1800.1))
+        self.fake.download_text = json.dumps(vm_result, ensure_ascii=False)
+        raw = self.run_draft(duration=2394.5)
+        self.assertEqual(raw, recorded(vm_result, 2394.5))
+        with open(self.draft_path(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), raw)
+        self.assertEqual(speakers.draft_id(raw), speakers.draft_id(vm_result))
+        calls = len(self.fake.calls)
+        self.assertEqual(self.run_draft(duration=2394.5), raw)        # the cached rerun is accepted
+        self.assertEqual(len(self.fake.calls), calls)
+
+    def test_fresh_draft_with_an_unknown_local_length_records_none(self):           # R19
+        raw = self.run_draft(duration=0)
+        self.assertNotIn("local_duration", raw["meta"])
+
+    def test_cached_draft_of_another_local_length_raises_without_starting_a_vm(self):   # F1/R19
+        self.write_cached(local=600.0)
         with self.assertRaises(colab.ColabError) as cm:
-            self.run_draft(duration=1200.0)
+            self.run_draft(duration=900.0)
         msg = str(cm.exception)
-        for needle in ("600", "1200", "colab_draft.json"):
+        for needle in ("600", "900", "colab_draft.json"):
             self.assertIn(needle, msg)
-        self.assertEqual(self.fake.subcommands(), [])
+        self.assertEqual(self.fake.calls, [])
         self.assertTrue(os.path.exists(self.draft_path()))   # never deleted automatically
 
-    def test_cached_draft_within_2s_or_without_a_length_is_used(self):          # F1
-        with open(self.draft_path(), "w", encoding="utf-8") as f:
-            json.dump(RESULT, f)
-        self.assertEqual(self.run_draft(duration=601.9), RESULT)
-        self.assertEqual(self.run_draft(duration=598.1), RESULT)
-        self.assertEqual(self.run_draft(duration=0), RESULT)     # local length unknown
-        no_length = dict(RESULT, meta={"gpu": "Tesla T4"})
-        with open(self.draft_path(), "w", encoding="utf-8") as f:
-            json.dump(no_length, f)
-        self.assertEqual(self.run_draft(duration=1200.0), no_length)
+    def test_cached_length_check_compares_local_lengths_only(self):                 # F1/R19
+        raw = self.write_cached(local=2394.5, audio_seconds=1800.1)
+        self.assertEqual(self.run_draft(duration=2394.5), raw)
+        self.assertEqual(self.run_draft(duration=2396.4), raw)      # within 2 s
+        self.assertEqual(self.run_draft(duration=0), raw)           # local length unknown now
+        raw = self.write_cached(local=None, audio_seconds=600.0)
+        self.assertEqual(self.run_draft(duration=1200.0), raw)      # never compared with audio_seconds
         self.assertEqual(self.fake.calls, [])
 
     def test_cached_run_still_releases_a_vm_left_in_the_record(self):

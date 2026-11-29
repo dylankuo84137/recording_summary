@@ -6,6 +6,7 @@ chunk-sized drafts to agy for correction, and renders the named transcript.
 """
 
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, replace
 
@@ -14,6 +15,13 @@ MAX_LINE_CHARS = 80        # merged same-speaker text is cut before it exceeds t
 PROMPT_MAX_CHARS = 120     # Whisper prompt budget
 SENTENCE_END = "，。！？、；：…"
 CORRECTION_RE = re.compile(r"^L(\d+)\s*[\t|｜:：]?\s*(.*)$")
+ECHO_TIME_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\][\t ]*")          # draft column agy sometimes echoes back
+ECHO_SPEAKER_RE = re.compile(r"^說話者[A-Za-z0-9]+(?:[\t ]+|\s*[：:]\s*|$)")  # ... and the speaker column
+TSV_HEADER = ["代號", "建議名字", "依據", "代表發言", "確認名字"]
+SAMPLE_COUNT = 3           # representative lines shown per speaker in speakers.tsv
+SAMPLE_CHARS = 40
+PROPOSAL_LETTER_RE = re.compile(r"^(?:說話者)?([A-Za-z]|\d+)$")
+CELL_BREAKS_RE = re.compile("[\t\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")   # tab + everything str.splitlines splits on
 
 
 @dataclass
@@ -100,7 +108,7 @@ def apply_corrections(lines: list[Line], reply: str) -> list[Line]:
         m = CORRECTION_RE.match(row)
         if not m:
             continue
-        text = m.group(2).strip()
+        text = ECHO_SPEAKER_RE.sub("", ECHO_TIME_RE.sub("", m.group(2).strip(), count=1), count=1).strip()
         if text:
             fixes[f"L{int(m.group(1)):04d}"] = text
     return [replace(l, text=fixes[l.id], corrected=True) if l.id in fixes else replace(l) for l in lines]
@@ -122,8 +130,16 @@ def format_segment(lines: list[Line], names: dict[str, str]) -> str:
 
 
 def save_lines(path: str, lines: list[Line]) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump([asdict(l) for l in lines], f, ensure_ascii=False, indent=1)
+    """Write atomically (temp file, then rename) so an interrupted save never leaves a truncated file."""
+    tmp = path + ".part"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump([asdict(l) for l in lines], f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def load_lines(path: str) -> list[Line]:
@@ -135,3 +151,100 @@ def whisper_prompt(context_answers: dict) -> str:
     """Whisper prompt from title, speaker and notes (audience excluded), capped at 120 chars."""
     parts = [str(context_answers.get(k) or "").strip() for k in ("title", "speaker", "notes")]
     return re.sub(r"\s+", " ", "。".join(p for p in parts if p)).strip()[:PROMPT_MAX_CHARS]
+
+
+@dataclass
+class SpeakerRow:
+    letter: str
+    suggestion: str
+    evidence: str
+    samples: str
+    confirmed: str
+
+
+def letters_in(lines: list[Line]) -> list[str]:
+    """Speaker letters in order of first appearance."""
+    return list(dict.fromkeys(l.speaker for l in lines))
+
+
+def parse_proposals(reply: str) -> dict[str, tuple[str, str]]:
+    """Parse agy's name proposals (``letter<TAB>name<TAB>evidence`` rows) into ``letter -> (name, evidence)``.
+
+    Tolerates code fences, blank lines, header/prose rows and a leading ``說話者`` before the letter.
+    """
+    out: dict[str, tuple[str, str]] = {}
+    for row in reply.splitlines():
+        row = row.strip()
+        if not row or row.startswith("```"):
+            continue
+        cells = [c.strip() for c in row.split("\t")]
+        m = PROPOSAL_LETTER_RE.match(cells[0])
+        if not m:
+            continue
+        out[m.group(1).upper()] = (cells[1] if len(cells) > 1 else "", " ".join(c for c in cells[2:] if c))
+    return out
+
+
+def _cell(text: str) -> str:
+    """Make text safe for one TSV cell: no tab or line break may survive."""
+    return CELL_BREAKS_RE.sub(" ", text).strip()
+
+
+def _samples(lines: list[Line], letter: str) -> str:
+    """Up to three of the speaker's longest lines, shown in time order, cut to 40 chars each."""
+    mine = [l for l in lines if l.speaker == letter]
+    longest = sorted(mine, key=lambda l: -len(l.text))[:SAMPLE_COUNT]
+    return " ／ ".join(f"[{hms(l.start)}] {_cell(l.text)[:SAMPLE_CHARS]}" for l in sorted(longest, key=lambda l: l.start))
+
+
+def _write_rows(path: str, rows: list[SpeakerRow]) -> None:
+    out = ["\t".join(TSV_HEADER)]
+    out += ["\t".join(_cell(c) for c in (r.letter, r.suggestion, r.evidence, r.samples, r.confirmed)) for r in rows]
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def write_speakers_tsv(path: str, lines: list[Line], proposals: dict[str, tuple[str, str]]) -> None:
+    """Write speakers.tsv with one unconfirmed row per speaker; proposals only pre-fill suggestions."""
+    rows = []
+    for letter in letters_in(lines):
+        name, evidence = proposals.get(letter, ("", ""))
+        rows.append(SpeakerRow(letter, name, evidence, _samples(lines, letter), ""))
+    _write_rows(path, rows)
+
+
+def read_rows(path: str) -> list[SpeakerRow]:
+    """Read speakers.tsv as saved by an editor or spreadsheet (BOM, CRLF, padding, reordered rows)."""
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read()
+    rows = []
+    for raw in text.splitlines():
+        cells = [c.strip() for c in raw.split("\t")][:len(TSV_HEADER)]
+        cells += [""] * (len(TSV_HEADER) - len(cells))
+        if not cells[0] or cells[0] == TSV_HEADER[0]:
+            continue
+        rows.append(SpeakerRow(*cells))
+    return rows
+
+
+def read_confirmed_names(path: str) -> dict[str, str] | None:
+    """``letter -> name`` once every row has a confirmed name (``-`` becomes ``與會者``); else None."""
+    rows = read_rows(path)
+    if not rows or any(not r.confirmed for r in rows):
+        return None
+    return {r.letter: display_name(r.letter, {r.letter: r.confirmed}) for r in rows}
+
+
+def confirm_in_terminal(path: str, input_fn=input, print_fn=print) -> dict[str, str]:
+    """Ask for each speaker's name (Enter accepts the suggestion) and write the answers back to the TSV."""
+    rows = read_rows(path)
+    for r in rows:
+        evidence = f"（{r.evidence}）" if r.evidence else ""
+        print_fn(f"說話者{r.letter} — 建議：{r.suggestion or '（無）'}{evidence}")
+        if r.samples:
+            print_fn(f"  代表發言：{r.samples}")
+        print_fn("名字 [Enter=接受建議, -=與會者]:")    # input_fn takes no prompt so a plain iterator can stand in for it
+        answer = input_fn().strip()
+        r.confirmed = "與會者" if answer == "-" else answer or r.suggestion or "與會者"
+    _write_rows(path, rows)
+    return {r.letter: r.confirmed for r in rows}

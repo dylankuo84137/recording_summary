@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -20,6 +21,13 @@ RAW = {"segments": [
                  {"start": 4.2, "end": 9.0, "speaker": "SPEAKER_00"},
                  {"start": 9.0, "end": 12.0, "speaker": "SPEAKER_02"},
                  {"start": 28.0, "end": 29.5, "speaker": "SPEAKER_00"}]}
+
+LINES = [Line("L0001", 0.0, 5.0, "A", "大家好，今天我們談冬季螺旋"),
+         Line("L0002", 20.0, 25.0, "A", "第二句"),
+         Line("L0003", 40.0, 45.0, "A", "第三句比較長一點點點點"),
+         Line("L0004", 283.2, 290.0, "B", "因為去年我們大家都參加了這個活動"),
+         Line("L0005", 300.0, 303.0, "B", "好")]
+LINES3 = LINES + [Line("L0006", 400.0, 405.0, "C", "我補充一下")]
 
 
 class SpeakersTest(unittest.TestCase):
@@ -96,6 +104,127 @@ class SpeakersTest(unittest.TestCase):
     def test_hms(self):
         self.assertEqual(speakers.hms(283.2), "00:04:43")
         self.assertEqual(speakers.hms(3725), "01:02:05")
+
+    def test_apply_corrections_strips_echoed_time_and_speaker_columns(self):
+        lines = [Line("L0001", 0, 4, "A", "華德教"), Line("L0002", 4, 9, "27", "由醫師面"),
+                 Line("L0003", 9, 12, "B", "原文")]
+        reply = ("L0001\t[00:00:00]\t說話者A\t校正文字\n"
+                 "L0002\t[00:00:04]\t說話者27\t第二句\n"
+                 "L0003\t[00:00:09]\t說話者B\t")
+        out = speakers.apply_corrections(lines, reply)
+        self.assertEqual([l.text for l in out], ["校正文字", "第二句", "原文"])   # empty remainder keeps draft
+
+    def test_save_lines_is_atomic(self):
+        old = [Line("L0001", 0, 1, "A", "舊")]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "lines.json")
+            speakers.save_lines(path, old)
+            self.assertEqual(os.listdir(d), ["lines.json"])             # no .part left behind
+            with mock.patch("recording_summary.speakers.json.dump", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    speakers.save_lines(path, [Line("L0001", 0, 1, "A", "新")])
+            self.assertEqual(speakers.load_lines(path), old)             # old file untouched
+            self.assertEqual(os.listdir(d), ["lines.json"])
+
+    def test_format_segment_starts_new_row_at_80_char_cap(self):
+        lines = [Line("L0001", 0, 2, "A", "甲" * 50 + "，"), Line("L0002", 2.5, 4, "A", "乙" * 50)]
+        out = speakers.format_segment(lines, {}).split("\n")
+        self.assertEqual(len(out), 2)
+        self.assertTrue(out[1].startswith("[00:00:02] 說話者A："))
+
+    def test_format_segment_speaker_change_starts_new_row_even_within_gap(self):
+        lines = [Line("L0001", 0, 2, "A", "你好。"), Line("L0002", 2.5, 4, "B", "你好")]
+        self.assertEqual(speakers.format_segment(lines, {}), "[00:00:00] 說話者A：你好。\n[00:00:02] 說話者B：你好")
+
+    def test_format_segment_joins_unpunctuated_text_with_comma(self):
+        lines = [Line("L0001", 0, 2, "A", "我們知道"), Line("L0002", 2.5, 4, "A", "故事")]
+        self.assertEqual(speakers.format_segment(lines, {}), "[00:00:00] 說話者A：我們知道，故事")
+
+    def test_parse_proposals_reads_letter_name_evidence(self):
+        self.assertEqual(speakers.parse_proposals("A\t阿明老師\t主講\nB\t雅婷老師\t06:22 被稱呼為亞婷\nC\t\t無明確線索"),
+                         {"A": ("阿明老師", "主講"), "B": ("雅婷老師", "06:22 被稱呼為亞婷"), "C": ("", "無明確線索")})
+
+    def test_parse_proposals_tolerates_format_drift(self):
+        reply = "```\n代號\t名字\t依據\n\n說話者A\t阿明老師\t主講\nb\t雅婷老師\n這是一句說明文字\n27\t\t\n```"
+        self.assertEqual(speakers.parse_proposals(reply),
+                         {"A": ("阿明老師", "主講"), "B": ("雅婷老師", ""), "27": ("", "")})
+
+    def test_written_tsv_is_unconfirmed_and_shows_samples(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            speakers.write_speakers_tsv(path, LINES, {"A": ("阿明老師", "主講")})
+            self.assertIsNone(speakers.read_confirmed_names(path))
+            rows = speakers.read_rows(path)
+        self.assertEqual([r.letter for r in rows], ["A", "B"])
+        self.assertEqual((rows[0].suggestion, rows[0].evidence, rows[0].confirmed), ("阿明老師", "主講", ""))
+        self.assertEqual((rows[1].suggestion, rows[1].evidence), ("", ""))    # no proposal still listed
+        self.assertIn("[00:04:43]", rows[1].samples)
+
+    def test_samples_are_three_longest_in_time_order_cut_to_40_chars(self):
+        lines = [Line("L0001", 0, 1, "A", "短"), Line("L0002", 10, 11, "A", "長" * 50),
+                 Line("L0003", 20, 21, "A", "中" * 10), Line("L0004", 30, 31, "A", "較" * 20)]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            speakers.write_speakers_tsv(path, lines, {})
+            samples = speakers.read_rows(path)[0].samples
+        self.assertEqual(samples, f"[00:00:10] {'長' * 40} ／ [00:00:20] {'中' * 10} ／ [00:00:30] {'較' * 20}")
+
+    def test_cell_text_with_tabs_and_newlines_keeps_one_row_per_speaker(self):
+        lines = [Line("L0001", 0, 1, "A", "有\t定位\r\n字元\u2028和另一個")]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            speakers.write_speakers_tsv(path, lines, {"A": ("阿明\t老師", "主\n講")})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(len(f.read().splitlines()), 2)           # header + one speaker
+            row = speakers.read_rows(path)[0]
+        self.assertEqual((row.suggestion, row.evidence), ("阿明 老師", "主 講"))
+
+    def test_confirmed_names_and_dash_means_attendee(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            speakers.write_speakers_tsv(path, LINES, {})
+            with open(path, encoding="utf-8") as f:
+                head = f.read().splitlines()[0]
+            self.assertEqual(head.split("\t"), speakers.TSV_HEADER)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\t".join(speakers.TSV_HEADER) + "\nA\t阿明老師\t主講\t\t阿明老師\nB\t\t\t\t-\n")
+            self.assertEqual(speakers.read_confirmed_names(path), {"A": "阿明老師", "B": "與會者"})
+
+    def test_hand_edited_tsv_still_reads(self):               # Review Focus 4
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write("\ufeff代號\t建議名字\t依據\t代表發言\t確認名字\r\nB\t\t\t\t雅婷老師  \r\n\r\nA\t阿明老師\t\t\t阿明老師\r\n")
+            self.assertEqual(speakers.read_confirmed_names(path), {"A": "阿明老師", "B": "雅婷老師"})
+
+    def test_short_rows_are_padded_and_missing_confirmation_stays_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("代號\t建議名字\t依據\t代表發言\t確認名字\nA\t阿明老師\nB\t\t\t\t雅婷老師\n")
+            self.assertIsNone(speakers.read_confirmed_names(path))
+            self.assertEqual([r.confirmed for r in speakers.read_rows(path)], ["", "雅婷老師"])
+
+    def test_terminal_confirmation_accepts_renames_and_defaults(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            speakers.write_speakers_tsv(path, LINES3, {"A": ("阿明老師", "主講"), "B": ("雅婷老師", "被稱呼為亞婷")})
+            shown = []
+            names = speakers.confirm_in_terminal(path, input_fn=iter(["", "林雅婷", ""]).__next__,
+                                                 print_fn=lambda *a: shown.append(" ".join(map(str, a))))
+            self.assertEqual(names, {"A": "阿明老師", "B": "林雅婷", "C": "與會者"})   # Enter w/o suggestion -> 與會者
+            self.assertEqual(speakers.read_confirmed_names(path), names)               # written back
+        text = "\n".join(shown)
+        self.assertIn("說話者A — 建議：阿明老師（主講）", text)
+        self.assertIn("[00:04:43]", text)
+        self.assertIn("名字 [Enter=接受建議, -=與會者]:", text)
+
+    def test_terminal_confirmation_dash_means_attendee(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speakers.tsv")
+            speakers.write_speakers_tsv(path, LINES, {"A": ("阿明老師", "")})
+            names = speakers.confirm_in_terminal(path, input_fn=iter(["-", " 雅婷老師 "]).__next__, print_fn=lambda *a: None)
+        self.assertEqual(names, {"A": "與會者", "B": "雅婷老師"})
 
     def test_whisper_prompt_uses_title_speaker_notes_and_caps_length(self):
         p = speakers.whisper_prompt({"title": "教師會：冬季螺旋", "speaker": "阿明老師", "audience": "全校",

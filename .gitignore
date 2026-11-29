@@ -13,6 +13,7 @@ combined.mp4
 audio.m4a
 audio_chunks/
 full_transcript.txt
+summary_request.md
 summary.md
 *.filelist.txt
 

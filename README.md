@@ -1,6 +1,6 @@
 # recording_summary
 
-An end-to-end pipeline that turns video/audio recordings into structured summaries using AI via the OpenRouter API — transcribed, summarized, and ready to publish to Google Docs, with edits made there synced back.
+An end-to-end pipeline that turns video/audio recordings into structured summaries using Gemini — by default through the Antigravity CLI (`agy`) on a Gemini subscription, with the OpenRouter API as a fallback — transcribed, summarized, and ready to publish to Google Docs, with edits made there synced back.
 
 ## Features
 
@@ -31,7 +31,23 @@ apt install ffmpeg
 
 ## Setup
 
-Set your OpenRouter API key as an environment variable, or place it in a `.env` file:
+### Default backend: agy (Gemini subscription)
+
+Install the Antigravity CLI and sign in once (`agy`); `agy models` lists the model ids.
+No API key is needed. Each chunk is handed to `agy -p` headless with a JSON schema; agy
+reads the audio file itself (permissions are never loosened — any shell command it tries
+is auto-denied), and every agy conversation is deleted as soon as its answer is read,
+because it stores a copy of the audio (~15 MB per 10-minute chunk).
+
+Defaults: `gemini-4-neon-medium` for transcription, `gemini-4-neon-high` for the summary.
+Override both with `--model`, or each with `AGY_TRANSCRIBE_MODEL` / `AGY_SUMMARY_MODEL`.
+Measured on a 32-minute Mandarin meeting: about 1 minute per 10-minute chunk.
+
+### Fallback backend: OpenRouter
+
+Use `--backend openrouter` (or `RECORDING_SUMMARY_BACKEND=openrouter`) when the
+subscription quota runs out or agy is unavailable. Set your OpenRouter API key as an
+environment variable, or place it in a `.env` file:
 
 ```bash
 export OPENROUTER_API_KEY=your_key_here
@@ -43,7 +59,7 @@ Or create a `.env` file in the project root or current directory:
 OPENROUTER_API_KEY=your_key_here
 ```
 
-You can also set a default model in the same `.env` (overridden by `--model`):
+You can also set a default OpenRouter model in the same `.env` (overridden by `--model`):
 
 ```
 OPENROUTER_MODEL=google/gemini-2.5-pro
@@ -69,7 +85,10 @@ python3 recording_to_summary.py
 python3 recording_to_summary.py /path/to/recordings
 
 # Use a specific model and output language
-python3 recording_to_summary.py /path/to/recordings --model google/gemini-2.5-pro --summary-lang English
+python3 recording_to_summary.py /path/to/recordings --model gemini-4-neon-high --summary-lang English
+
+# Fall back to OpenRouter (pay-per-use) when the Gemini subscription quota runs out
+python3 recording_to_summary.py /path/to/recordings --backend openrouter --model google/gemini-2.5-pro
 
 # Resume from existing transcript (skip transcription step)
 python3 recording_to_summary.py /path/to/recordings --no-transcribe
@@ -80,8 +99,9 @@ python3 recording_to_summary.py /path/to/recordings --no-transcribe
 | Option | Default | Description |
 |--------|---------|-------------|
 | `video_dir` | `.` | Directory containing video/audio source files |
-| `--api-key` | env var | OpenRouter API key (or use `OPENROUTER_API_KEY`) |
-| `--model` | `$OPENROUTER_MODEL`, else `google/gemini-2.5-flash` | OpenRouter model to use |
+| `--backend` | `$RECORDING_SUMMARY_BACKEND`, else `agy` | `agy` (Gemini subscription) or `openrouter` (fallback) |
+| `--api-key` | env var | OpenRouter API key, openrouter backend only (or use `OPENROUTER_API_KEY`) |
+| `--model` | see Setup | Model for both steps. agy: `gemini-4-neon-medium` / `gemini-4-neon-high`; openrouter: `$OPENROUTER_MODEL`, else `google/gemini-2.5-flash` |
 | `--chunk` | `600` | Audio chunk size in seconds |
 | `--source-lang` | `English,Traditional Chinese` | Languages spoken in the audio |
 | `--summary-lang` | `Traditional Chinese` | Output language for the summary |
@@ -110,7 +130,8 @@ recording_summary/
     ├── __init__.py
     ├── cli.py                # CLI argument parsing and pipeline orchestration
     ├── pipeline.py           # FFmpeg-based media processing
-    ├── api.py                # OpenRouter API client
+    ├── agy.py                # Antigravity CLI (agy) backend — default
+    ├── api.py                # OpenRouter API client — fallback; shared chunk caching
     ├── prompts.py            # Prompt template loader
     ├── gdoc.py               # Summary markdown → Google Docs converter
     ├── gdoc_sync.py          # Google Docs → summary markdown (reverse sync)
@@ -124,9 +145,9 @@ recording_summary/
 1. **Concat** — Merges all source files into `combined.mp4`
 2. **Extract** — Pulls audio into `audio.m4a` via FFmpeg
 3. **Split** — Divides audio into `audio_chunks/chunk_NNN.m4a` files
-4. **Transcribe** — Sends each chunk to the API; caches results as `transcript_NNN.txt`
+4. **Transcribe** — Sends each chunk to agy (or the API); caches results as `transcript_NNN.txt`
 5. **Merge** — Combines chunk transcripts into `full_transcript.txt`
-6. **Summarize** — Sends full transcript + context to API; writes `summary.md`
+6. **Summarize** — Sends full transcript + context to agy (or the API); writes `summary.md`. With agy, a prompt over 100 KB is written to `summary_request.md` in the working directory and agy reads it from there
 
 Intermediate files are stored in the working directory. Audio chunks are deleted after transcription by default (use `--keep-chunks` to retain them). Use `--no-concat`, `--no-extract`, or `--no-transcribe` to resume a pipeline from a checkpoint.
 

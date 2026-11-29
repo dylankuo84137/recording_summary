@@ -1,4 +1,4 @@
-"""OpenRouter API: transcription and summarization."""
+"""OpenRouter API: transcription and summarization (the fallback backend; agy.py is the default)."""
 
 import os
 import re
@@ -104,7 +104,12 @@ def transcribe_chunk(api_key, model, chunk_index, start_sec, filepath, context, 
     return call_api(api_key, model, messages)
 
 
-def transcribe_all(api_key, model, chunks, context, source_langs, chunk_dir):
+def transcribe_all(transcribe, chunks, chunk_dir):
+    """Transcribe every chunk, caching each result as transcript_NNN.txt.
+
+    ``transcribe(chunk_index, start_sec, filepath)`` returns the text of one chunk; it is the
+    OpenRouter ``transcribe_chunk`` or the agy one, with the backend's own arguments bound.
+    """
     transcripts = []
     for chunk_index, start_sec, filepath in chunks:
         cache_file = os.path.join(chunk_dir, f"transcript_{chunk_index:03d}.txt")
@@ -116,8 +121,7 @@ def transcribe_all(api_key, model, chunks, context, source_langs, chunk_dir):
         else:
             print(f"  Transcribing chunk {chunk_index:02d} ({mins:02d}:{secs:02d})...", end=" ", flush=True)
             try:
-                text = transcribe_chunk(api_key, model, chunk_index, start_sec, filepath,
-                                        context, source_langs)
+                text = transcribe(chunk_index, start_sec, filepath)
                 open(cache_file, "w").write(text)
                 print(f"✓ ({len(text)} chars)")
             except Exception as e:

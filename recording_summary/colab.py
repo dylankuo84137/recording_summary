@@ -16,6 +16,10 @@ are ever released:
   unassigned and dropped from the record. A run that was killed leaves its VM in the record and
   the next run releases it before doing anything else.
 * One run at a time: an exclusive ``flock`` keeps two runs from claiming each other's VMs.
+* Kills: while ``run_draft`` runs (main thread only), SIGTERM and SIGHUP raise ``SystemExit``,
+  so a kill, a Bash timeout or an SSH drop goes through the same claim and release code as an
+  error. Only SIGKILL skips it; the record then carries the VM to the next run, except during
+  the seconds of ``colab new`` itself, before the claim is written.
 
 Listing and unassigning go through ``colab_assignments.py`` under the colab CLI's own Python:
 the CLI has no command that prints bare endpoints, and ``colab sessions`` reports an auth
@@ -29,8 +33,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 
@@ -60,10 +66,44 @@ EXEC_GRACE = 600                        # on top of exec's own --timeout
 _CLI_NOISE = ("[colab] A new version of Colab CLI", "[colab] Run 'colab update'",
               "[colab] To silence this check")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+KILL_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 class ColabError(Exception):
     """Any reason the Colab step could not deliver a draft."""
+
+
+def _say(line):
+    """Progress line. After an SSH drop the terminal is gone; that must not abort the cleanup."""
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
+
+
+def _exit_on_signal(signum, frame):
+    _say(f"  ⚠ 收到 {signal.Signals(signum).name}，先釋放 Colab VM 再結束")
+    raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def _kills_raise():
+    """Turn SIGTERM/SIGHUP into SystemExit so the VM is released on the way out."""
+    if threading.current_thread() is not threading.main_thread():
+        yield                          # signal handlers can only be set from the main thread
+        return
+    previous = {}
+    try:
+        for sig in KILL_SIGNALS:
+            old = signal.getsignal(sig)
+            if old == signal.SIG_IGN:  # e.g. nohup: the owner asked this run to survive it
+                continue
+            previous[sig] = old
+            signal.signal(sig, _exit_on_signal)
+        yield
+    finally:
+        for sig, old in previous.items():
+            signal.signal(sig, signal.SIG_DFL if old is None else old)
 
 
 def exec_timeout(duration):
@@ -212,14 +252,14 @@ class _Colab:
             return
         still = left & self.listed()
         if still:
-            print(f"  Colab: 釋放上次中斷留下的 VM（{', '.join(sorted(still))}）", flush=True)
+            _say(f"  Colab: 釋放上次中斷留下的 VM（{', '.join(sorted(still))}）")
             self.unassign(still)
         _save_owned(self.record, set())
 
     def draft(self, audio_path, draft_path, token, prompt, gpu, duration):
         name = "rs-" + datetime.now().strftime("%Y%m%d-%H%M%S")
         before = self.listed()          # nothing started yet: a failure here simply aborts
-        print(f"  Colab: 開 {gpu} VM {name}", flush=True)
+        _say(f"  Colab: 開 {gpu} VM {name}")
         try:
             self.start(name, gpu, before)
             raw = self.job(name, audio_path, draft_path, token, prompt, duration)
@@ -253,18 +293,18 @@ class _Colab:
             if attempt == 0:
                 time.sleep(CLAIM_RETRY_SEC)
         if after is None:
-            print(f"  ⚠ Colab: 列不出 VM 清單（{error}）", flush=True)
+            _say(f"  ⚠ Colab: 列不出 VM 清單（{error}）")
             return
         self.owned |= after - before      # finish() releases these even if the save fails
         try:
             _save_owned(self.record, self.owned)
         except ColabError as e:
-            print(f"  ⚠ Colab: {e}", flush=True)
+            _say(f"  ⚠ Colab: {e}")
             return
         self.claimed = bool(after - before) or not new_ok
 
     def job(self, name, audio_path, draft_path, token, prompt, duration):
-        print("  Colab: 上傳音檔", flush=True)
+        _say("  Colab: 上傳音檔")
         ext = os.path.splitext(audio_path)[1] or ".audio"
         self.cli("upload", name, os.path.abspath(audio_path), REMOTE_AUDIO + ext,
                  timeout=STEP_TIMEOUT["upload"])
@@ -278,17 +318,17 @@ class _Colab:
             finally:
                 os.remove(path)
 
-        print("  Colab: 安裝 pyannote", flush=True)
+        _say("  Colab: 安裝 pyannote")
         self.cli("install", name, PYANNOTE, timeout=STEP_TIMEOUT["install"])
 
         limit = exec_timeout(duration)
-        print(f"  Colab: 執行分人作業（timeout {limit}s）", flush=True)
+        _say(f"  Colab: 執行分人作業（timeout {limit}s）")
         r = self.cli("exec", name, "--timeout", str(limit), "-f", JOB, timeout=limit + EXEC_GRACE)
         if JOB_DONE not in (r.stdout or "") + (r.stderr or ""):
             # An exception on the VM is only kernel output; `colab exec` still exits 0.
             raise ColabError(f"VM 上的分人作業沒有完成：{_tail(r)}")
 
-        print("  Colab: 下載結果", flush=True)
+        _say("  Colab: 下載結果")
         part = draft_path + ".part"
         try:
             self.cli("download", name, REMOTE_RESULT, part, timeout=STEP_TIMEOUT["download"])
@@ -308,7 +348,7 @@ class _Colab:
         try:
             self.cli("stop", name, timeout=STEP_TIMEOUT["stop"])
         except ColabError as e:
-            print(f"  ⚠ Colab: colab stop 失敗（{e}），改用 unassign 釋放", flush=True)
+            _say(f"  ⚠ Colab: colab stop 失敗（{e}），改用 unassign 釋放")
         held = sorted(self.owned)
         try:
             if self.owned:
@@ -318,15 +358,15 @@ class _Colab:
                 self.owned = set()
                 _save_owned(self.record, self.owned)
         except ColabError as e:
-            print(f"  ⚠ Colab: 無法確認 VM 已釋放（{e}）。紀錄留在 {self.record}，下次執行會再釋放；"
-                  "也請用 colab sessions 檢查。", flush=True)
+            _say(f"  ⚠ Colab: 無法確認 VM 已釋放（{e}）。紀錄留在 {self.record}，下次執行會再釋放；"
+                 "也請用 colab sessions 檢查。")
             if not failing:
                 raise ColabError(f"無法確認 VM 已釋放：{e}") from None
             return
         if not self.claimed:
-            print("  ⚠ Colab: 無法確認這次開的 VM 都已釋放，請用 colab sessions 檢查。", flush=True)
+            _say("  ⚠ Colab: 無法確認這次開的 VM 都已釋放，請用 colab sessions 檢查。")
         elif held:
-            print(f"  Colab: 已釋放 VM（{', '.join(held)}）", flush=True)
+            _say(f"  Colab: 已釋放 VM（{', '.join(held)}）")
 
 
 def _release_leftovers_only():
@@ -339,15 +379,21 @@ def _release_leftovers_only():
         with _exclusive(state):
             _Colab(colab_bin, py, state).release_leftovers()
     except ColabError as e:
-        print(f"  ⚠ Colab: 上次留下的 VM 沒能釋放（{e}），請用 colab sessions 檢查。", flush=True)
+        _say(f"  ⚠ Colab: 上次留下的 VM 沒能釋放（{e}），請用 colab sessions 檢查。")
 
 
 def run_draft(audio_path, work_dir, prompt, gpu="T4", duration=0.0):
     """Return the raw Colab result ``{"meta", "segments", "turns"}`` for the whole recording.
 
     Cached as ``work_dir/colab_draft.json``. Raises ``ColabError`` (reason in Chinese) when the
-    draft cannot be produced; the VM this call started is released on every way out.
+    draft cannot be produced, and ``SystemExit`` on SIGTERM/SIGHUP; the VM this call started is
+    released on every way out except SIGKILL.
     """
+    with _kills_raise():
+        return _run_draft(audio_path, work_dir, prompt, gpu, duration)
+
+
+def _run_draft(audio_path, work_dir, prompt, gpu, duration):
     draft_path = os.path.join(work_dir, DRAFT_FILE)
     if os.path.exists(draft_path):
         raw = _read_draft(draft_path)

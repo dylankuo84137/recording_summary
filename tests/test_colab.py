@@ -7,9 +7,11 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from contextlib import redirect_stdout
@@ -122,7 +124,9 @@ class FakeColab:
         return [ep for c in self.helper_calls("unassign") for ep in c[4:]]
 
 
-class RunDraftTest(unittest.TestCase):
+class ColabCase(unittest.TestCase):
+    """Temp state/work dirs, env overrides, a fake colab and a patched sleep."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -167,6 +171,8 @@ class RunDraftTest(unittest.TestCase):
     def draft_path(self):
         return os.path.join(self.work, colab.DRAFT_FILE)
 
+
+class RunDraftTest(ColabCase):
     # -- the normal run --------------------------------------------------------------------
     def test_success_runs_steps_in_order_and_releases_vm(self):
         raw = self.run_draft()
@@ -452,6 +458,104 @@ class RunDraftTest(unittest.TestCase):
     def test_l4_is_passed_through(self):
         self.run_draft(gpu="L4")
         self.assertEqual(self.fake.cli("new")[0][6:], ["--gpu", "L4"])
+
+
+class BrokenTerminal(io.StringIO):
+    """stdout after an SSH drop: every write fails with EIO once ``broken`` is set."""
+    broken = False
+
+    def write(self, s):
+        if self.broken:
+            raise OSError(5, "Input/output error")
+        return super().write(s)
+
+
+class KillSignalTest(ColabCase):
+    """A kill or a hangup goes through the same release path as an error."""
+
+    def setUp(self):
+        super().setUp()
+        # Without run_draft's own handlers these turn a kill into a test failure, not a dead runner.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+            signal.signal(sig, self.unconverted)
+
+    @staticmethod
+    def unconverted(signum, frame):
+        raise AssertionError(f"signal {signum} reached the caller's handler during run_draft")
+
+    def kill_during(self, sub, sig, create=False, break_terminal=False):
+        def hook():
+            if create:
+                self.fake.server.add(NEW_VM)
+            if break_terminal:
+                self.out.broken = True
+            os.kill(os.getpid(), sig)
+        self.fake.during[sub] = hook
+
+    def test_sigterm_during_new_still_claims_and_releases(self):
+        self.kill_during("new", signal.SIGTERM, create=True)
+        with self.assertRaises(SystemExit) as cm:
+            self.run_draft()
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_hangup_during_exec_releases_even_though_the_terminal_is_gone(self):
+        self.out = BrokenTerminal()
+        self.fake.fail("stop")             # leave the release to the record + unassign path
+        self.kill_during("exec", signal.SIGHUP, break_terminal=True)
+        with self.assertRaises(SystemExit) as cm:
+            self.run_draft()
+        self.assertEqual(cm.exception.code, 128 + signal.SIGHUP)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_previous_handlers_are_restored_after_return_and_after_raise(self):
+        self.run_draft()
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.unconverted)
+        self.assertIs(signal.getsignal(signal.SIGHUP), self.unconverted)
+        os.remove(self.draft_path())
+        self.fake.fail("exec")
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.unconverted)
+        self.assertIs(signal.getsignal(signal.SIGHUP), self.unconverted)
+
+    def test_handlers_are_converted_only_while_run_draft_runs(self):
+        seen = []
+        self.fake.during["exec"] = lambda: seen.append(
+            (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)))
+        self.run_draft()
+        term, hup = seen[0]
+        self.assertIsNot(term, self.unconverted)
+        self.assertIsNot(hup, self.unconverted)
+
+    def test_ignored_hangup_stays_ignored_for_nohup_runs(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        seen = []
+        self.fake.during["exec"] = lambda: seen.append(signal.getsignal(signal.SIGHUP))
+        self.run_draft()
+        self.assertEqual(seen, [signal.SIG_IGN])
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+    def test_outside_the_main_thread_handlers_are_left_alone(self):
+        errors, seen = [], []
+        self.fake.during["exec"] = lambda: seen.append(signal.getsignal(signal.SIGTERM))
+
+        def work():
+            try:
+                self.run_draft()
+            except BaseException as e:      # noqa: B902 - report anything to the test thread
+                errors.append(e)
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(seen, [self.unconverted])
+        self.assertEqual(self.fake.server, set())
 
 
 class AssignmentsHelperTest(unittest.TestCase):

@@ -149,9 +149,9 @@ It works with the agy backend only; `--speakers --backend openrouter` prints
 
 **Reruns.** A rerun reuses `colab_draft.json`, the `corrected_NNN.json` files and `speakers.tsv`, so it
 neither starts a VM nor calls agy again for work that is done. The exit-3 stop does not clean up
-`audio_chunks/`, and a successful run without `--keep-chunks` deletes only the chunk audio: the
-`corrected_NNN.json` files stay, so after renaming a speaker in `speakers.tsv` a rerun of the same
-command only rebuilds the transcript and the summary.
+`audio_chunks/`, and a finished `--speakers` run without `--keep-chunks` (also one that fell back)
+deletes everything there except the `corrected_NNN.json` files, so after renaming a speaker in
+`speakers.tsv` a rerun of the same command only rebuilds the transcript and the summary.
 
 Each `corrected_NNN.json`, and `speakers.tsv` through its sidecar `speakers.tsv.draft`, records which
 Colab draft it was made from. Delete `colab_draft.json` to redo the Colab step: the next run starts a VM,

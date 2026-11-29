@@ -138,9 +138,31 @@ class MainTest(unittest.TestCase):
         self.assertIn("corrected_NNN.json", out)
         self.assertNotIn("Cleaned up chunk directory.", out)
 
-    def test_fallback_run_still_removes_the_whole_chunk_directory(self):   # F2
+    def test_fallback_after_corrections_keeps_them(self):                    # R19
+        def corrected_then_failed(audio, chunks, chunk_dir, *args, **kwargs):
+            with open(os.path.join(chunk_dir, "corrected_000.json"), "w") as f:
+                f.write("{}")
+            open(os.path.join(chunk_dir, "transcript_000.txt"), "w").close()   # e.g. an older run's
+            raise colab.ColabError("寫不了 speakers.tsv")
+        code, out, _, gen, chunk_dir = self.run_main("--speakers", tws={"side_effect": corrected_then_failed})
+        self.assertIsNone(code)
+        self.assertIs(gen.call_args.kwargs["speakers"], False)
+        self.assertEqual(os.listdir(chunk_dir), ["corrected_000.json"])
+        self.assertIn("corrected_NNN.json", out)
+
+    def test_fallback_with_nothing_to_keep_removes_the_chunk_directory(self):   # F2/R19
         code, out, _, _, chunk_dir = self.run_main(
             "--speakers", tws={"side_effect": colab.ColabError("x")})
+        self.assertIsNone(code)
+        self.assertFalse(os.path.exists(chunk_dir))
+        self.assertIn("  Cleaned up chunk directory.\n", out)
+
+    def test_plain_run_still_removes_the_whole_chunk_directory(self):          # R19
+        chunk_dir = os.path.join(self.dir, "audio_chunks")
+        os.makedirs(chunk_dir)
+        with open(os.path.join(chunk_dir, "corrected_000.json"), "w") as f:   # from an earlier --speakers run
+            f.write("{}")
+        code, out, _, _, _ = self.run_main()
         self.assertIsNone(code)
         self.assertFalse(os.path.exists(chunk_dir))
         self.assertIn("  Cleaned up chunk directory.\n", out)

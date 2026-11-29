@@ -1,5 +1,6 @@
 """CLI entry point: argument parsing, user prompts, and main pipeline."""
 
+import fnmatch
 import glob
 import os
 import sys
@@ -176,13 +177,27 @@ def transcribe_audio(args, backend, api_key, audio_file, chunk_dir, work_dir,
     return api.transcribe_all(transcribe, chunks, chunk_dir), False
 
 
-def _remove_chunk_audio(chunk_dir):
-    """Delete the ``chunk_*`` audio files only; split_audio recreates them if a rerun needs them."""
-    for path in glob.glob(os.path.join(glob.escape(chunk_dir), "chunk_*")):
+def _clean_chunks_keeping_corrections(chunk_dir):
+    """Delete everything in chunk_dir except corrected_NNN.json; returns how many were kept.
+
+    The corrections are tied to their Colab draft, so keeping them is safe; the chunk audio is
+    recreated by split_audio if a rerun needs it. With nothing kept the directory goes too.
+    """
+    kept = 0
+    for path in glob.glob(os.path.join(glob.escape(chunk_dir), "*")):
+        if fnmatch.fnmatch(os.path.basename(path), "corrected_*.json"):
+            kept += 1
+            continue
         try:
             os.remove(path)
         except OSError:
             pass
+    if not kept:
+        try:
+            os.rmdir(chunk_dir)
+        except OSError:
+            pass
+    return kept
 
 
 def main():
@@ -305,12 +320,14 @@ def main():
 
         if not args.keep_chunks:
             import shutil
-            if used_speakers:
-                # corrected_NNN.json hold speaker letters, not names: keeping them lets a
-                # rename in speakers.tsv be rerun without correcting every chunk again
-                _remove_chunk_audio(chunk_dir)
-                print("  已刪除音檔片段；保留 audio_chunks/corrected_NNN.json，"
-                      "改 speakers.tsv 的名字後重跑不必重新校正。")
+            if args.speakers:
+                # corrected_NNN.json hold speaker letters, not names: keeping them (also after a
+                # fallback) lets a rename in speakers.tsv be rerun without correcting again
+                if _clean_chunks_keeping_corrections(chunk_dir):
+                    print("  已刪除音檔片段；保留 audio_chunks/corrected_NNN.json，"
+                          "改 speakers.tsv 的名字後重跑不必重新校正。")
+                else:
+                    print("  Cleaned up chunk directory.")
             else:
                 shutil.rmtree(chunk_dir, ignore_errors=True)
                 print("  Cleaned up chunk directory.")

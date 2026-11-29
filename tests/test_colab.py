@@ -56,9 +56,10 @@ class FakeColab:
         self.calls = []
         self.failing = {}             # subcommand or helper action -> after_create
         self.fail_stderr = "Traceback (most recent call last):\nRuntimeError: boom"
-        self.during = {}              # subcommand -> hook run before it answers
+        self.during = {}              # subcommand or helper action -> hook run before it answers
         self.new_adds_vm = True
         self.hide_new_vm_once = False
+        self.install_stdout = "[colab] Installing packages on rs (preferring uv)...\nInstallation Complete (via uv)!\n"
         self.exec_stdout = "[job] decode: 3.1s\n[job] DONE {}\n"
         self.exec_stderr = NOTICE
         self.download_text = json.dumps(RESULT, ensure_ascii=False)
@@ -84,6 +85,8 @@ class FakeColab:
             self.sessions[name] = NEW_VM
         elif sub == "stop" and name in self.sessions:
             self.server.discard(self.sessions.pop(name))
+        elif sub == "install":
+            return done(cmd, stdout=self.install_stdout)
         elif sub == "exec":
             return done(cmd, stdout=self.exec_stdout, stderr=self.exec_stderr)
         elif sub == "download":
@@ -94,6 +97,8 @@ class FakeColab:
     def _helper(self, cmd):
         assert cmd[1:3] == ["-I", pkg_path("colab_assignments.py")], cmd
         action = cmd[3]
+        if action in self.during:
+            self.during[action]()
         if action in self.failing:
             return done(cmd, stderr="Traceback ...\nRefreshError: invalid_grant", code=1)
         if action == "list":
@@ -197,9 +202,13 @@ class RunDraftTest(ColabCase):
         self.assertRegex(name, r"^rs-\d{8}-\d{6}$")
         self.assertEqual(self.fake.cli("new")[0][6:], ["--gpu", "T4"])
         self.assertEqual(self.fake.cli("install")[0][6:], ["pyannote.audio>=4.1,<5"])
-        _, kw = self.fake.calls[0]
-        self.assertEqual((kw["capture_output"], kw["text"], kw["stdin"]),
-                         (True, True, subprocess.DEVNULL))
+        for _, kw in self.fake.calls:
+            self.assertEqual((kw["capture_output"], kw["text"], kw["stdin"]),
+                             (True, True, subprocess.DEVNULL))
+            # child output is decoded as UTF-8 whatever the locale, and terminal signals
+            # (Ctrl-C, SSH hangup) reach only this process, never a cleanup child
+            self.assertEqual((kw["encoding"], kw["errors"]), ("utf-8", "replace"))
+            self.assertIs(kw["start_new_session"], True)
 
     def test_uploads_audio_token_and_prompt_to_fixed_remote_paths(self):
         prompts = []
@@ -293,6 +302,7 @@ class RunDraftTest(ColabCase):
         self.fake.fail("stop")
         raw = self.run_draft()
         self.assertEqual(raw, RESULT)
+        self.assertNotIn("失敗（colab stop", self.out.getvalue())   # Minor 8: no doubled prefix
         self.assertEqual(self.fake.unassigned(), [NEW_VM])
         self.assertEqual(self.fake.server, set())
         self.assertEqual(self.record(), [])
@@ -371,6 +381,109 @@ class RunDraftTest(ColabCase):
         self.assertEqual(self.fake.unassigned(), [NEW_VM])
         self.assertEqual(self.fake.server, set())
         self.assertEqual(self.record(), [])
+
+    def test_record_write_failure_after_new_names_the_real_cause(self):  # Minor 8
+        os.makedirs(os.path.join(self.state, "colab-owned.json.part"))  # the atomic write fails
+        with self.assertRaisesRegex(colab.ColabError, "寫不進 VM 紀錄檔"):
+            self.run_draft()
+        self.assertNotIn("upload", self.fake.subcommands())
+        self.assertEqual(self.fake.server, set())
+
+    def test_cached_run_leaves_the_record_to_a_run_holding_the_lock(self):  # Minor 8
+        with open(self.draft_path(), "w", encoding="utf-8") as f:
+            json.dump(RESULT, f)
+        self.write_record([NEW_VM])
+        self.fake.server = {NEW_VM}
+        with open(os.path.join(self.state, "colab.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.fake.calls, [])
+        self.assertIn("由它負責釋放", self.out.getvalue())
+        self.assertNotIn("沒能釋放", self.out.getvalue())
+
+    def test_interrupted_new_whose_vm_lands_late_is_still_claimed(self):   # Minor 2
+        def interrupted():
+            self.fake.server.add(NEW_VM)
+            self.fake.hide_new_vm_once = True      # assigned, not listed yet
+            raise KeyboardInterrupt
+        self.fake.during["new"] = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_draft()
+        self.sleep.assert_called_once_with(5)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_new_killed_by_its_local_timeout_counts_as_interrupted(self):   # Minor 2
+        def timed_out():
+            self.fake.server.add(NEW_VM)
+            self.fake.hide_new_vm_once = True
+            raise subprocess.TimeoutExpired("colab", colab.STEP_TIMEOUT["new"])
+        self.fake.during["new"] = timed_out
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.sleep.assert_called_once_with(5)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+
+    def test_interrupted_new_with_nothing_listed_warns_to_check(self):   # Minor 2
+        def interrupted():
+            raise KeyboardInterrupt
+        self.fake.during["new"] = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_draft()
+        self.sleep.assert_called_once_with(5)
+        self.assertIn("colab sessions", self.out.getvalue())
+
+    def test_unreadable_token_raises_before_any_vm(self):                # Minor 3
+        with open(self.token, "wb") as f:
+            f.write(b"\xff\xfe hf_")
+        with self.assertRaisesRegex(colab.ColabError, "HF token"):
+            self.run_draft()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_prompt_file_failure_is_a_colab_error_and_releases(self):    # Minor 3
+        with mock.patch.object(colab.tempfile, "mkstemp", side_effect=OSError(28, "No space")):
+            with self.assertRaises(colab.ColabError):
+                self.run_draft()
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_draft_rename_failure_is_a_colab_error_and_releases(self):   # Minor 3
+        real = os.replace
+
+        def replace(src, dst):
+            if dst.endswith(colab.DRAFT_FILE):
+                raise OSError(116, "Stale file handle")
+            return real(src, dst)
+        with mock.patch.object(colab.os, "replace", replace):
+            with self.assertRaises(colab.ColabError):
+                self.run_draft()
+        self.assertFalse(os.path.exists(self.draft_path() + ".part"))
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_done_marker_echoed_in_a_traceback_is_not_success(self):    # Minor 4
+        self.fake.exec_stdout = "[job] decode: 3.1s\n"
+        self.fake.exec_stderr = (NOTICE + 'Traceback (most recent call last):\n'
+                                 '    print("[job] DONE", json.dumps(meta))\n'
+                                 'OSError: [Errno 28] No space left on device\n')
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertNotIn("download", self.fake.subcommands())
+
+    def test_done_marker_must_start_a_stdout_line(self):                 # Minor 4
+        self.fake.exec_stdout = 'echo: print("[job] DONE")\n'
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+
+    def test_failed_install_stops_before_the_long_job(self):             # Minor 5
+        self.fake.install_stdout = "[colab] Installing packages on rs (preferring uv)...\n"
+        self.fake.fail_stderr = ""
+        with self.assertRaisesRegex(colab.ColabError, "pyannote"):
+            self.run_draft()
+        self.assertNotIn("exec", self.fake.subcommands())
+        self.assertEqual(self.fake.server, set())
 
     def test_release_failure_keeps_vm_in_record_without_masking_the_error(self):
         self.fake.fail("exec")
@@ -513,16 +626,75 @@ class KillSignalTest(ColabCase):
         self.assertEqual(self.fake.server, set())
         self.assertEqual(self.record(), [])
 
+    def test_second_signal_during_release_waits_until_the_vm_is_released(self):   # Important 1
+        self.kill_during("exec", signal.SIGHUP)
+        self.fake.during["stop"] = lambda: (os.kill(os.getpid(), signal.SIGHUP),
+                                            self.fake.fail("stop"))
+        with self.assertRaises(SystemExit) as cm:
+            self.run_draft()
+        self.assertEqual(cm.exception.code, 128 + signal.SIGHUP)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+        self.assertIn("正在釋放 VM，請勿中斷", self.out.getvalue())
+
+    def test_signal_during_success_path_release_waits_then_exits(self):         # Important 1
+        self.fake.during["stop"] = lambda: (os.kill(os.getpid(), signal.SIGTERM),
+                                            self.fake.fail("stop"))
+        with self.assertRaises(SystemExit) as cm:
+            self.run_draft()
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+        self.assertTrue(os.path.exists(self.draft_path()))
+
+    def test_signal_during_a_release_that_fails_still_exits(self):              # Important 1
+        self.fake.during["stop"] = lambda: (os.kill(os.getpid(), signal.SIGTERM),
+                                            self.fake.fail("stop"), self.fake.fail("unassign"))
+        with self.assertRaises(SystemExit) as cm:
+            self.run_draft()
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertIsInstance(cm.exception.__context__, colab.ColabError)
+        self.assertEqual(self.record(), [NEW_VM])
+
+    def test_ctrl_c_during_release_waits_then_raises_keyboard_interrupt(self):  # Important 1
+        self.fake.fail("exec")
+        self.fake.during["stop"] = lambda: (os.kill(os.getpid(), signal.SIGINT),
+                                            self.fake.fail("stop"))
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_draft()
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_signal_during_the_claim_listing_waits_for_the_record(self):        # Important 1
+        lists = []
+
+        def list_hook():
+            lists.append(1)
+            if len(lists) == 2:                # the listing right after `new`
+                os.kill(os.getpid(), signal.SIGTERM)
+        self.fake.during["list"] = list_hook
+        with self.assertRaises(SystemExit):
+            self.run_draft()
+        self.assertNotIn("upload", self.fake.subcommands())
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
     def test_previous_handlers_are_restored_after_return_and_after_raise(self):
+        sigint = signal.getsignal(signal.SIGINT)
         self.run_draft()
         self.assertIs(signal.getsignal(signal.SIGTERM), self.unconverted)
         self.assertIs(signal.getsignal(signal.SIGHUP), self.unconverted)
+        self.assertIs(signal.getsignal(signal.SIGINT), sigint)
         os.remove(self.draft_path())
         self.fake.fail("exec")
         with self.assertRaises(colab.ColabError):
             self.run_draft()
         self.assertIs(signal.getsignal(signal.SIGTERM), self.unconverted)
         self.assertIs(signal.getsignal(signal.SIGHUP), self.unconverted)
+        self.assertIs(signal.getsignal(signal.SIGINT), sigint)
 
     def test_handlers_are_converted_only_while_run_draft_runs(self):
         seen = []

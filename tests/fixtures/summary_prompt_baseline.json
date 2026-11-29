@@ -1,0 +1,35 @@
+[
+ {
+  "kwargs": {
+   "transcript": "第一段逐字稿",
+   "source_langs": [
+    "Traditional Chinese"
+   ],
+   "summary_lang": "Traditional Chinese"
+  },
+  "prompt": "Below is the full transcript of a recorded session.\nThe audio may contain: Traditional Chinese.\n\n=== TRANSCRIPT START ===\n第一段逐字稿\n=== TRANSCRIPT END ===\n\n請用Traditional Chinese撰寫摘要。\nPlease write a well-structured summary. Format each of the following top-level\nsections as a level-2 Markdown heading (for example \"## 概述 Overview\"):\n\n- 概述 Overview — 2–3 sentences\n- 核心觀點 Key Points — bulleted list\n- 內容詳述 Detailed Breakdown — organized by theme, one '### ' sub-heading per theme\n- 重要引言或案例 Notable Quotes / Examples — if any\n- 行動建議與結論 Action Items / Takeaways — concrete suggestions for the audience\n\nIn the 內容詳述 / Detailed Breakdown section, give each theme its own level-3\nheading (\"### \"). Use \"-\" for bullet points and indent nested bullets with two\nspaces. Do not use bold text as a substitute for headings.\n\nThe summary should be clear, concrete, and useful as a standalone reference document.\nBe comprehensive and faithful to the source: preserve every concrete detail the\nspeakers mention — specific examples, named works / people / places, dates, figures,\ntechnical terms, and awards — as well as all logistical or event information\n(schedules, times, locations, sign-up details, and upcoming activities). Do not drop\nor over-generalize specifics for the sake of brevity; completeness takes priority over\nconciseness, and there is no length limit.\nDo not annotate audio timestamps (e.g. 00:00 or 00:00–03:00) anywhere in the summary.\nOutput only the summary itself. Do not add any preamble, opening remarks,\nor sign-off (for example, do not begin with phrases like \"好的，這是…\" or\n\"Here is the summary:\"). Do not wrap the summary in code fences or surround\nit with horizontal rules (---).\n"
+ },
+ {
+  "kwargs": {
+   "transcript": "Hello",
+   "source_langs": [
+    "English",
+    "Chinese"
+   ],
+   "summary_lang": "English",
+   "context": "Recording Context: 教師會",
+   "timestamps": true
+  },
+  "prompt": "Recording background:\nRecording Context: 教師會\n\nBelow is the full transcript of a recorded session.\nThe audio may contain: English, Chinese.\n\n=== TRANSCRIPT START ===\nHello\n=== TRANSCRIPT END ===\n\nWrite the summary in English.\nPlease write a well-structured summary. Format each of the following top-level\nsections as a level-2 Markdown heading (for example \"## 概述 Overview\"):\n\n- 概述 Overview — 2–3 sentences\n- 核心觀點 Key Points — bulleted list\n- 內容詳述 Detailed Breakdown — organized by theme, one '### ' sub-heading per theme\n- 重要引言或案例 Notable Quotes / Examples — if any\n- 行動建議與結論 Action Items / Takeaways — concrete suggestions for the audience\n\nIn the 內容詳述 / Detailed Breakdown section, give each theme its own level-3\nheading (\"### \"). Use \"-\" for bullet points and indent nested bullets with two\nspaces. Do not use bold text as a substitute for headings.\n\nThe summary should be clear, concrete, and useful as a standalone reference document.\nBe comprehensive and faithful to the source: preserve every concrete detail the\nspeakers mention — specific examples, named works / people / places, dates, figures,\ntechnical terms, and awards — as well as all logistical or event information\n(schedules, times, locations, sign-up details, and upcoming activities). Do not drop\nor over-generalize specifics for the sake of brevity; completeness takes priority over\nconciseness, and there is no length limit.\nIn the Detailed Breakdown, annotate the corresponding audio timestamps (e.g. 00:00–03:00) for each theme.\nOutput only the summary itself. Do not add any preamble, opening remarks,\nor sign-off (for example, do not begin with phrases like \"好的，這是…\" or\n\"Here is the summary:\"). Do not wrap the summary in code fences or surround\nit with horizontal rules (---).\n"
+ },
+ {
+  "kwargs": {
+   "transcript": "x",
+   "source_langs": "zh",
+   "summary_lang": "Traditional Chinese",
+   "context": "背景",
+   "timestamps": false
+  },
+  "prompt": "Recording background:\n背景\n\nBelow is the full transcript of a recorded session.\nThe audio may contain: zh.\n\n=== TRANSCRIPT START ===\nx\n=== TRANSCRIPT END ===\n\n請用Traditional Chinese撰寫摘要。\nPlease write a well-structured summary. Format each of the following top-level\nsections as a level-2 Markdown heading (for example \"## 概述 Overview\"):\n\n- 概述 Overview — 2–3 sentences\n- 核心觀點 Key Points — bulleted list\n- 內容詳述 Detailed Breakdown — organized by theme, one '### ' sub-heading per theme\n- 重要引言或案例 Notable Quotes / Examples — if any\n- 行動建議與結論 Action Items / Takeaways — concrete suggestions for the audience\n\nIn the 內容詳述 / Detailed Breakdown section, give each theme its own level-3\nheading (\"### \"). Use \"-\" for bullet points and indent nested bullets with two\nspaces. Do not use bold text as a substitute for headings.\n\nThe summary should be clear, concrete, and useful as a standalone reference document.\nBe comprehensive and faithful to the source: preserve every concrete detail the\nspeakers mention — specific examples, named works / people / places, dates, figures,\ntechnical terms, and awards — as well as all logistical or event information\n(schedules, times, locations, sign-up details, and upcoming activities). Do not drop\nor over-generalize specifics for the sake of brevity; completeness takes priority over\nconciseness, and there is no length limit.\nDo not annotate audio timestamps (e.g. 00:00 or 00:00–03:00) anywhere in the summary.\nOutput only the summary itself. Do not add any preamble, opening remarks,\nor sign-off (for example, do not begin with phrases like \"好的，這是…\" or\n\"Here is the summary:\"). Do not wrap the summary in code fences or surround\nit with horizontal rules (---).\n"
+ }
+]

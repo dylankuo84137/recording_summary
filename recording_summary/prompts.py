@@ -24,7 +24,34 @@ def format_transcribe(chunk_index, timestamp, source_langs, context=""):
     )
 
 
-def format_summary(transcript, source_langs, summary_lang, context="", timestamps=False):
+def format_correct(chunk_index, timestamp, source_langs, context, draft):
+    """Prompt for correcting one chunk's numbered draft lines against its audio."""
+    tpl = _load("correct.yaml")
+    context_block = f"Recording background:\n{context}\n\n" if context else ""
+    lang_list = ", ".join(source_langs) if isinstance(source_langs, list) else source_langs
+    return tpl["user_template"].format(
+        context_block=context_block,
+        chunk_index=chunk_index,
+        timestamp=timestamp,
+        source_langs=lang_list,
+        draft=draft,
+        instructions=tpl["instructions"],
+    )
+
+
+def format_name_speakers(transcript, context=""):
+    """Prompt for proposing a name per speaker letter from the labelled transcript."""
+    tpl = _load("name_speakers.yaml")
+    context_block = f"Recording background:\n{context}\n\n" if context else ""
+    return tpl["user_template"].format(
+        context_block=context_block,
+        transcript=transcript,
+        instructions=tpl["instructions"],
+    )
+
+
+def format_summary(transcript, source_langs, summary_lang, context="", timestamps=False,
+                   speakers=False):
     tpl = _load("summary.yaml")
     context_block = f"Recording background:\n{context}\n\n" if context else ""
     lang_list = ", ".join(source_langs) if isinstance(source_langs, list) else source_langs
@@ -50,6 +77,9 @@ def format_summary(transcript, source_langs, summary_lang, context="", timestamp
             "anywhere in the summary."
         )
 
+    # Empty when off, so the prompt stays byte-identical to the one without speaker support.
+    speaker_instruction = "\n" + tpl["speaker_instruction"] if speakers else ""
+
     return tpl["user_template"].format(
         context_block=context_block,
         source_langs=lang_list,
@@ -57,4 +87,5 @@ def format_summary(transcript, source_langs, summary_lang, context="", timestamp
         lang_instruction=lang_instruction,
         section_list=section_list,
         timestamp_instruction=timestamp_instruction,
+        speaker_instruction=speaker_instruction,
     )

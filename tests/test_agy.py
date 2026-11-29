@@ -11,6 +11,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from recording_summary import agy, cli
+from recording_summary import prompts as P
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
 
 def agy_result(field=None, value=None, status="SUCCESS", cid="11111111-2222-3333-4444-555555555555"):
@@ -117,6 +120,137 @@ class GenerateSummaryTest(unittest.TestCase):
         self.assertIn(request, prompt)
         self.assertEqual(kw["cwd"], self.tmp.name)
         self.assertIn(long_text, open(request, encoding="utf-8").read())
+
+
+class SpeakerPromptsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.chunk = os.path.join(self.tmp.name, "chunk_000.m4a")
+        open(self.chunk, "wb").close()
+        mock.patch.object(agy.time, "sleep").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_correct_chunk_sends_draft_and_audio_and_returns_lines(self):
+        fake = FakeAgy(agy_result("lines", "L0001\t華德福"))
+        draft = "L0001\t[00:00:00]\t說話者A\t華德教"
+        with mock.patch.object(agy.subprocess, "run", fake):
+            out = agy.correct_chunk("m", 0, 0, self.chunk, draft, "Recording Context: 教師會",
+                                    ["Traditional Chinese"])
+        self.assertEqual(out, "L0001\t華德福")
+        (cmd, kw), = fake.runs()
+        prompt = cmd[cmd.index("-p") + 1]
+        self.assertIn(draft, prompt)
+        self.assertIn(self.chunk, prompt)
+        self.assertIn("教師會", prompt)
+        self.assertIn("不要執行任何終端機指令", prompt)
+        self.assertIn("lines 欄位", prompt)
+        self.assertIn('"lines"', cmd[cmd.index("--json-schema") + 1])
+        self.assertNotIn("--dangerously-skip-permissions", cmd)
+        self.assertEqual(kw["cwd"], os.path.dirname(self.chunk))
+
+    def test_correct_prompt_pins_the_reply_format(self):
+        text = P.format_correct(2, "20:00", ["Traditional Chinese"], "Recording Context: 教師會",
+                                "L0007\t[00:20:01]\t說話者B\t好")
+        self.assertIn("segment 2", text)
+        self.assertIn("20:00", text)
+        self.assertIn("L0007\t[00:20:01]\t說話者B\t好", text)
+        self.assertIn("L0001<TAB>校正後文字", text)
+        for rule in ("不要時間", "不要說話者", "程式碼區塊", "不要翻譯"):
+            self.assertIn(rule, text)
+
+    def test_propose_names_is_text_only_and_short_input_goes_inline(self):
+        fake = FakeAgy(agy_result("speakers", "A\t王老師\t00:01 被點名"))
+        with mock.patch.object(agy.subprocess, "run", fake):
+            out = agy.propose_speaker_names("m", "[00:00:01] 說話者A：我是王老師", "背景：教師會",
+                                            self.tmp.name)
+        self.assertEqual(out, "A\t王老師\t00:01 被點名")
+        (cmd, kw), = fake.runs()
+        prompt = cmd[cmd.index("-p") + 1]
+        self.assertIn("[00:00:01] 說話者A：我是王老師", prompt)
+        self.assertIn("教師會", prompt)
+        self.assertIn("不要執行任何終端機指令", prompt)
+        self.assertIn("speakers 欄位", prompt)
+        self.assertIn('"speakers"', cmd[cmd.index("--json-schema") + 1])
+        self.assertEqual(kw["cwd"], self.tmp.name)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "speaker_names_request.md")))
+
+    def test_propose_names_long_transcript_goes_through_a_file(self):
+        long_text = "[00:00:01] 說話者A：很長的逐字稿。" * 8000
+        fake = FakeAgy(agy_result("speakers", "A\t\t無明確線索"))
+        with mock.patch.object(agy.subprocess, "run", fake):
+            agy.propose_speaker_names("m", long_text, "", self.tmp.name)
+        (cmd, kw), = fake.runs()
+        prompt = cmd[cmd.index("-p") + 1]
+        request = os.path.join(self.tmp.name, "speaker_names_request.md")
+        self.assertNotIn(long_text, prompt)
+        self.assertIn(request, prompt)
+        self.assertIn("依檔案裡的指示提出說話者名單。", prompt)
+        self.assertNotIn("撰寫摘要", prompt)
+        self.assertEqual(kw["cwd"], self.tmp.name)
+        with open(request, encoding="utf-8") as f:
+            self.assertIn(long_text, f.read())
+
+    def test_name_prompt_pins_the_reply_format(self):
+        text = P.format_name_speakers("[00:00:01] 說話者A：大家好", "Recording Context: 教師會")
+        self.assertIn("[00:00:01] 說話者A：大家好", text)
+        self.assertIn("教師會", text)
+        self.assertIn("A<TAB>建議名字<TAB>依據", text)
+        self.assertIn("無明確線索", text)
+
+    def test_summary_asks_for_attribution_only_with_speakers(self):
+        on = P.format_summary("t", ["zh"], "Traditional Chinese", speakers=True)
+        off = P.format_summary("t", ["zh"], "Traditional Chinese")
+        self.assertIn("凡是提議、決定、分工與待辦", on)
+        self.assertNotIn("凡是提議", off)
+
+    def test_summary_prompt_without_speakers_is_byte_identical_to_before(self):
+        # Baseline rendered by the template as of main, before {speaker_instruction} existed.
+        with open(os.path.join(FIXTURES, "summary_prompt_baseline.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertGreaterEqual(len(cases), 3)
+        for case in cases:
+            self.assertEqual(P.format_summary(**case["kwargs"]), case["prompt"])
+            self.assertEqual(P.format_summary(**case["kwargs"], speakers=False), case["prompt"])
+
+    def test_speaker_instruction_is_one_line_after_the_timestamp_instruction(self):
+        on = P.format_summary("t", ["zh"], "Traditional Chinese", speakers=True)
+        off = P.format_summary("t", ["zh"], "Traditional Chinese")
+        instruction = "逐字稿已標出說話者。"
+        self.assertIn(instruction, on)
+        tail = "anywhere in the summary.\nOutput only"
+        self.assertIn(tail, off)
+        start = on.index(instruction)
+        line = on[start:on.index("\n", start)]
+        self.assertEqual(on, off.replace(tail, "anywhere in the summary.\n" + line + "\nOutput only"))
+
+    def test_generate_summary_passes_speakers_through(self):
+        fake = FakeAgy(agy_result("summary", "## 概述 Overview\n內容"))
+        with mock.patch.object(agy.subprocess, "run", fake):
+            agy.generate_summary("m", [(0, "逐字稿")], "", ["Traditional Chinese"],
+                                 "Traditional Chinese", work_dir=self.tmp.name, speakers=True)
+        (cmd, kw), = fake.runs()
+        self.assertIn("凡是提議、決定、分工與待辦", cmd[cmd.index("-p") + 1])
+
+    def test_generate_summary_prompts_are_unchanged_without_speakers(self):
+        rules = "不要執行任何終端機指令、不要建立或修改任何檔案。摘要的 Markdown 全文放在 summary 欄位。"
+        fake = FakeAgy(agy_result("summary", "## s"))
+        with mock.patch.object(agy.subprocess, "run", fake):
+            agy.generate_summary("m", [(0, "第一段逐字稿")], "", ["Traditional Chinese"],
+                                 "Traditional Chinese", work_dir=self.tmp.name)
+        (cmd, _), = fake.runs()
+        self.assertEqual(cmd[cmd.index("-p") + 1], P.format_summary(
+            "[Segment 1 — 00:00]\n第一段逐字稿", ["Traditional Chinese"], "Traditional Chinese")
+            + "\n\n" + rules)
+        fake = FakeAgy(agy_result("summary", "## s"))
+        with mock.patch.object(agy.subprocess, "run", fake):
+            agy.generate_summary("m", [(0, "很長的逐字稿。" * 8000)], "", ["Traditional Chinese"],
+                                 "Traditional Chinese", work_dir=self.tmp.name)
+        (cmd, _), = fake.runs()
+        path = os.path.join(os.path.abspath(self.tmp.name), agy.SUMMARY_REQUEST)
+        self.assertEqual(cmd[cmd.index("-p") + 1],
+                         f"用檔案檢視工具讀取 {agy.SUMMARY_REQUEST}（完整路徑 {path}），"
+                         "檔案很長，一定要分段讀到檔案結尾再動筆。依檔案裡的指示撰寫摘要。" + rules)
 
 
 class ChildConversationTest(unittest.TestCase):

@@ -10,6 +10,9 @@ sections:
   - label: "行動建議與結論 Action Items / Takeaways"
     hint: "concrete suggestions for the audience"
 
+# Appended after the timestamp line only in --speakers mode (see prompts.format_summary).
+speaker_instruction: "逐字稿已標出說話者。概述以外的各節，凡是提議、決定、分工與待辦，都要寫出是誰；名字照逐字稿寫，標成「與會者」或「說話者X」的照寫，不要自己推測是誰。"
+
 user_template: |
   {context_block}Below is the full transcript of a recorded session.
   The audio may contain: {source_langs}.
@@ -35,7 +38,7 @@ user_template: |
   (schedules, times, locations, sign-up details, and upcoming activities). Do not drop
   or over-generalize specifics for the sake of brevity; completeness takes priority over
   conciseness, and there is no length limit.
-  {timestamp_instruction}
+  {timestamp_instruction}{speaker_instruction}
   Output only the summary itself. Do not add any preamble, opening remarks,
   or sign-off (for example, do not begin with phrases like "好的，這是…" or
   "Here is the summary:"). Do not wrap the summary in code fences or surround

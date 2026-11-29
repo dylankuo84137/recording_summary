@@ -27,6 +27,7 @@ TRIES = 3
 # prompts larger than this are handed to agy as a file instead.
 INLINE_PROMPT_LIMIT = 100_000
 SUMMARY_REQUEST = "summary_request.md"
+SPEAKER_NAMES_REQUEST = "speaker_names_request.md"
 
 _CONV_ID = re.compile(
     r'conversationId[\\": ]*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})')
@@ -104,6 +105,11 @@ def call_agy(prompt, field, model, cwd):
     raise RuntimeError(f"agy call failed after {TRIES} attempts: {last}")
 
 
+def _read_audio_prefix(path):
+    return (f"用檔案檢視工具直接讀取音檔 {os.path.basename(path)}（完整路徑 {path}）。"
+            "不要執行任何終端機指令、不要轉檔、不要建立或修改任何檔案。")
+
+
 def transcribe_chunk(model, chunk_index, start_sec, filepath, context, source_langs):
     mins, secs = divmod(int(start_sec), 60)
     instructions = P.format_transcribe(
@@ -113,14 +119,48 @@ def transcribe_chunk(model, chunk_index, start_sec, filepath, context, source_la
         context=context,
     )
     path = os.path.abspath(filepath)
-    prompt = (f"用檔案檢視工具直接讀取音檔 {os.path.basename(path)}（完整路徑 {path}）。"
-              "不要執行任何終端機指令、不要轉檔、不要建立或修改任何檔案。"
-              "聽完後依下列指示轉錄，逐字稿放在 transcript 欄位：\n\n" + instructions)
+    prompt = (_read_audio_prefix(path)
+              + "聽完後依下列指示轉錄，逐字稿放在 transcript 欄位：\n\n" + instructions)
     return call_agy(prompt, "transcript", model, cwd=os.path.dirname(path))
 
 
+def correct_chunk(model, chunk_index, start_sec, filepath, draft, context, source_langs):
+    """Listen to one chunk and return agy's corrected text per draft line id (``L0001<TAB>text``)."""
+    mins, secs = divmod(int(start_sec), 60)
+    instructions = P.format_correct(
+        chunk_index=chunk_index,
+        timestamp=f"{mins:02d}:{secs:02d}",
+        source_langs=source_langs,
+        context=context,
+        draft=draft,
+    )
+    path = os.path.abspath(filepath)
+    prompt = (_read_audio_prefix(path) + "聽完後依下列指示校正，校正結果放在 lines 欄位：\n\n" + instructions)
+    return call_agy(prompt, "lines", model, cwd=os.path.dirname(path))
+
+
+def _inline_or_file(request, rules, work_dir, filename, action):
+    """Send ``request`` inline, or via ``filename`` in work_dir when too big for one argument."""
+    if len(request.encode("utf-8")) <= INLINE_PROMPT_LIMIT:
+        return f"{request}\n\n{rules}"
+    path = os.path.join(work_dir, filename)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(request)
+    return (f"用檔案檢視工具讀取 {filename}（完整路徑 {path}），"
+            f"檔案很長，一定要分段讀到檔案結尾再動筆。依檔案裡的指示{action}。" + rules)
+
+
+def propose_speaker_names(model, transcript, context, work_dir="."):
+    """Ask agy for ``A<TAB>name<TAB>basis`` rows, one per speaker letter in the transcript."""
+    request = P.format_name_speakers(transcript=transcript, context=context)
+    rules = "不要執行任何終端機指令、不要建立或修改任何檔案。說話者名單放在 speakers 欄位。"
+    work_dir = os.path.abspath(work_dir)
+    prompt = _inline_or_file(request, rules, work_dir, SPEAKER_NAMES_REQUEST, "提出說話者名單")
+    return call_agy(prompt, "speakers", model, cwd=work_dir)
+
+
 def generate_summary(model, transcripts, context, source_langs, summary_lang,
-                     timestamps=False, work_dir="."):
+                     timestamps=False, work_dir=".", speakers=False):
     full_text = "\n\n".join(
         f"[Segment {i+1} — {int(s//60):02d}:{int(s%60):02d}]\n{t}"
         for i, (s, t) in enumerate(transcripts)
@@ -131,15 +171,9 @@ def generate_summary(model, transcripts, context, source_langs, summary_lang,
         summary_lang=summary_lang,
         context=context,
         timestamps=timestamps,
+        speakers=speakers,
     )
     rules = "不要執行任何終端機指令、不要建立或修改任何檔案。摘要的 Markdown 全文放在 summary 欄位。"
     work_dir = os.path.abspath(work_dir)
-    if len(request.encode("utf-8")) <= INLINE_PROMPT_LIMIT:
-        prompt = f"{request}\n\n{rules}"
-    else:
-        path = os.path.join(work_dir, SUMMARY_REQUEST)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(request)
-        prompt = (f"用檔案檢視工具讀取 {SUMMARY_REQUEST}（完整路徑 {path}），"
-                  "檔案很長，一定要分段讀到檔案結尾再動筆。依檔案裡的指示撰寫摘要。" + rules)
+    prompt = _inline_or_file(request, rules, work_dir, SUMMARY_REQUEST, "撰寫摘要")
     return clean_summary(call_agy(prompt, "summary", model, cwd=work_dir))

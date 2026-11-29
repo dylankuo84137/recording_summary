@@ -13,17 +13,19 @@ are ever released:
   assigned the VM. The claim goes straight into an ownership record (atomic replace) because
   that record is the only thing that survives a crash or a kill.
 * Release: on every way out, ``colab stop`` runs, then each recorded VM that is still listed is
-  unassigned and dropped from the record. A run that was killed leaves its VM in the record and
-  the next run releases it before doing anything else.
+  unassigned and dropped from the record (tried up to three times, so one transient error does
+  not leave the VM running). A run that was killed leaves its VM in the record and the next run
+  releases it before doing anything else.
 * One run at a time: an exclusive ``flock`` keeps two runs from claiming each other's VMs.
 * Kills: while ``run_draft`` runs (main thread only), SIGTERM and SIGHUP raise ``SystemExit``
   and SIGINT ``KeyboardInterrupt``, so a kill, a Bash timeout, an SSH drop or Ctrl-C goes
   through the same claim and release code as an error. While the claim or the release itself
-  is running these signals are held and acted on once it is done, so a second Ctrl-C or the
-  extra SIGHUP bash sends on exit cannot abandon a half-done release; CLI children run in
-  their own session, so terminal signals never kill them mid-release. Only SIGKILL skips all
-  this: the record then carries the VM to the next run, except during the seconds of
-  ``colab new`` itself, before the claim is written.
+  is running, and once one signal has already been raised, these signals are held and acted on
+  once the claim or release is done, so a second Ctrl-C or the extra SIGHUP bash sends on exit
+  cannot abandon a half-done release; CLI children run in their own session, so terminal
+  signals never kill them mid-release. Only SIGKILL skips all this: the record then carries the
+  VM to the next run, except during the seconds of ``colab new`` itself, before the claim is
+  written.
 
 Listing and unassigning go through ``colab_assignments.py`` under the colab CLI's own Python:
 the CLI has no command that prints bare endpoints, and ``colab sessions`` reports an auth
@@ -58,6 +60,7 @@ REMOTE_RESULT = "/content/out/result.json"
 JOB_DONE = "[job] DONE"                 # colab_job.py's last line; `colab exec` exits 0 either way
 INSTALL_DONE = "Installation Complete"  # `colab install` also exits 0 when pip fails on the VM
 CLAIM_RETRY_SEC = 5
+RELEASE_RETRY_SEC = (5, 15)             # pauses before the 2nd and 3rd release check
 LENGTH_TOLERANCE_SEC = 2                # cached draft vs this audio: beyond this the draft is stale
 ERROR_TAIL = 300
 
@@ -85,10 +88,15 @@ class _Timeout(ColabError):
 
 
 def _say(line):
-    """Progress line. After an SSH drop the terminal is gone; that must not abort the cleanup."""
+    """Progress line that never raises.
+
+    After an SSH drop the terminal is gone (OSError), and a signal handler that prints while
+    the main code is mid-write re-enters the buffered writer (RuntimeError); neither may
+    abort the cleanup.
+    """
     try:
         print(line, flush=True)
-    except OSError:
+    except Exception:
         pass
 
 
@@ -99,22 +107,27 @@ def _exception_for(signum):
 class _Kills:
     """SIGTERM, SIGHUP and SIGINT during one ``run_draft`` call.
 
-    Normally they raise at once, so the claim and release code runs on the way out. Inside
+    The first one raises at once, so the claim and release code runs on the way out. Inside
     ``hold()`` (the claim and the release) they are only noted and raised when the block ends.
+    Once one has been raised, later ones are noted the same way even outside ``hold()``: the
+    first exception is already driving the claim and release, and a second raise in the gap
+    before the next ``hold()`` would skip them.
     """
 
     def __init__(self):
         self.holding = 0
         self.pending = None
+        self.fired = False
 
     def handle(self, signum, frame):
         name = signal.Signals(signum).name
-        if self.holding:
+        if self.holding or self.fired:
             if self.pending is None:
                 self.pending = signum
             _say(f"  Colab: 收到 {name}，正在釋放 VM，請勿中斷…")
             return
         _say(f"  ⚠ 收到 {name}，先釋放 Colab VM 再結束")
+        self.fired = True
         raise _exception_for(signum)
 
     @contextlib.contextmanager
@@ -126,6 +139,7 @@ class _Kills:
             self.holding -= 1
             if not self.holding and self.pending is not None:
                 signum, self.pending = self.pending, None
+                self.fired = True
                 raise _exception_for(signum)
 
     @contextlib.contextmanager
@@ -279,14 +293,21 @@ def _number(x):
 
 
 def _read_draft(path):
+    """Load and validate a Colab result, so a malformed item is a ColabError, not a crash later."""
+    name = os.path.basename(path)
     try:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
     except (OSError, ValueError) as e:
-        raise ColabError(f"Colab 結果 {os.path.basename(path)} 讀不了：{e}") from None
+        raise ColabError(f"Colab 結果 {name} 讀不了：{e}") from None
     if not (isinstance(raw, dict) and isinstance(raw.get("segments"), list)
             and isinstance(raw.get("turns"), list)):
-        raise ColabError(f"Colab 結果 {os.path.basename(path)} 缺 segments 或 turns")
+        raise ColabError(f"Colab 結果 {name} 缺 segments 或 turns")
+    for key, label in (("segments", "text"), ("turns", "speaker")):
+        for i, item in enumerate(raw[key]):
+            if not (isinstance(item, dict) and _number(item.get("start")) and _number(item.get("end"))
+                    and isinstance(item.get(label), str)):
+                raise ColabError(f"Colab 結果 {name} 的 {key}[{i}] 格式不對：{str(item)[:ERROR_TAIL]}")
     return raw
 
 
@@ -366,8 +387,10 @@ class _Colab:
         """Record every VM that appeared during ``new``; sets ``claimed`` / ``claim_problem``.
 
         ``outcome`` is "ok", "failed" (non-zero exit) or "interrupted" (a kill or a timeout,
-        whose assignment may still be landing). Listing and record failures are reported, not
-        raised, so the release that follows still runs.
+        whose assignment may still be landing). Whatever the outcome, a listing that shows
+        nothing new is repeated once after 5 s: a ``new`` that failed after the CLI's own
+        retries ran out can still have its assignment land late. Listing and record failures
+        are reported, not raised, so the release that follows still runs.
         """
         expect_vm = outcome != "failed"
         after, error = None, None
@@ -376,7 +399,7 @@ class _Colab:
                 after = self.listed()
             except ColabError as e:
                 after, error = None, e
-            if after is not None and (after - before or not expect_vm):
+            if after is not None and after - before:
                 break
             if attempt == 0:
                 time.sleep(CLAIM_RETRY_SEC)
@@ -395,6 +418,29 @@ class _Colab:
             self.claimed = True
         else:
             self.claim_problem = "VM 清單裡找不到這次開的 VM"
+
+    def release_owned(self):
+        """Unassign every owned VM still listed and empty the record; None once confirmed.
+
+        Tried up to three times (5 s, then 15 s apart): one transient listing or unassign error
+        would otherwise send a good run into the fallback and leave its VM to the next run.
+        """
+        error = None
+        for pause in (0,) + RELEASE_RETRY_SEC:
+            if pause:
+                _say(f"  Colab: {pause} 秒後再確認一次 VM 是否已釋放（{error}）")
+                time.sleep(pause)
+            try:
+                if self.owned:
+                    still = self.owned & self.listed()
+                    if still:
+                        self.unassign(still)
+                    _save_owned(self.record, set())
+                    self.owned = set()
+                return None
+            except ColabError as e:
+                error = e
+        return error
 
     def job(self, name, audio_path, draft_path, token, prompt, duration):
         _say("  Colab: 上傳音檔")
@@ -449,18 +495,12 @@ class _Colab:
         except ColabError as e:
             _say(f"  ⚠ Colab: {e}；改用 unassign 釋放")
         held = sorted(self.owned)
-        try:
-            if self.owned:
-                still = self.owned & self.listed()
-                if still:
-                    self.unassign(still)
-                self.owned = set()
-                _save_owned(self.record, self.owned)
-        except ColabError as e:
-            _say(f"  ⚠ Colab: 無法確認 VM 已釋放（{e}）。紀錄留在 {self.record}，下次執行會再釋放；"
+        error = self.release_owned()
+        if error is not None:
+            _say(f"  ⚠ Colab: 無法確認 VM 已釋放（{error}）。紀錄留在 {self.record}，下次執行會再釋放；"
                  "也請用 colab sessions 檢查。")
             if not failing:
-                raise ColabError(f"無法確認 VM 已釋放：{e}") from None
+                raise ColabError(f"無法確認 VM 已釋放：{error}") from None
             return
         if not self.claimed:
             _say("  ⚠ Colab: 無法確認這次開的 VM 都已釋放，請用 colab sessions 檢查。")
@@ -488,9 +528,9 @@ def run_draft(audio_path, work_dir, prompt, gpu="T4", duration=0.0):
 
     Cached as ``work_dir/colab_draft.json``; a cached draft whose ``meta.audio_seconds`` differs
     from ``duration`` by more than 2 s is stale and raises ``ColabError`` without starting a VM.
-    Raises ``ColabError`` (reason in Chinese) when the
-    draft cannot be produced, and ``SystemExit`` on SIGTERM/SIGHUP; the VM this call started is
-    released on every way out except SIGKILL.
+    Raises ``ColabError`` (reason in Chinese) when the draft cannot be produced, ``SystemExit``
+    on SIGTERM/SIGHUP and ``KeyboardInterrupt`` on SIGINT; the VM this call started is released
+    on every way out except SIGKILL.
     """
     kills = _Kills()
     with kills.installed():

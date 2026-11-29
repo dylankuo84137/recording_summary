@@ -55,6 +55,7 @@ class FakeColab:
         self.sessions = {}            # CLI-local session name -> endpoint
         self.calls = []
         self.failing = {}             # subcommand or helper action -> after_create
+        self.flaky = {}               # helper action -> how many more calls fail (then it works)
         self.fail_stderr = "Traceback (most recent call last):\nRuntimeError: boom"
         self.during = {}              # subcommand or helper action -> hook run before it answers
         self.new_adds_vm = True
@@ -99,7 +100,9 @@ class FakeColab:
         action = cmd[3]
         if action in self.during:
             self.during[action]()
-        if action in self.failing:
+        if action in self.failing or self.flaky.get(action):
+            if self.flaky.get(action):
+                self.flaky[action] -= 1
             return done(cmd, stderr="Traceback ...\nRefreshError: invalid_grant", code=1)
         if action == "list":
             listed = set(self.server)
@@ -266,7 +269,18 @@ class RunDraftTest(ColabCase):
         with self.assertRaises(colab.ColabError):
             self.run_draft()
         self.assertEqual(self.fake.unassigned(), [])
-        self.sleep.assert_not_called()
+        self.sleep.assert_called_once_with(5)              # F6: a failed `new` is listed twice
+        self.assertEqual(len(self.fake.helper_calls("list")), 3)   # before, and twice after
+
+    def test_failed_new_whose_vm_lands_late_is_still_claimed(self):         # F6
+        self.fake.fail("new", after_create=True)
+        self.fake.hide_new_vm_once = True                  # e.g. the CLI's own retries ran out
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.sleep.assert_called_once_with(5)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
 
     def test_exec_failure_stops_vm_and_raises(self):
         self.fake.fail("exec")
@@ -502,6 +516,68 @@ class RunDraftTest(ColabCase):
         self.assertEqual(self.record(), [NEW_VM])
         self.assertTrue(os.path.exists(self.draft_path()))
 
+    def test_release_check_is_retried_after_a_transient_failure(self):      # F7
+        self.fake.fail("stop")             # leave the release to the listing + unassign
+        self.fake.during["stop"] = lambda: self.fake.flaky.update(list=1)
+        self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(5)])
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_release_check_backs_off_5s_then_15s(self):                     # F7
+        self.fake.fail("stop")
+        self.fake.during["stop"] = lambda: self.fake.flaky.update(unassign=2)
+        self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(5), mock.call(15)])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_release_check_gives_up_after_three_attempts(self):             # F7
+        self.fake.during["stop"] = lambda: (self.fake.fail("stop"), self.fake.fail("list"))
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertEqual(self.sleep.call_args_list, [mock.call(5), mock.call(15)])
+        self.assertEqual(len(self.fake.helper_calls("list")), 5)   # before + after new, 3 release checks
+        self.assertEqual(self.record(), [NEW_VM])
+
+    def test_release_check_is_retried_on_the_failure_path_too(self):        # F7
+        self.fake.fail("exec")
+        self.fake.fail_stderr = "RuntimeError: CUDA out of memory"
+        self.fake.fail("stop")
+        self.fake.during["stop"] = lambda: self.fake.flaky.update(list=1)
+        with self.assertRaisesRegex(colab.ColabError, "CUDA out of memory"):
+            self.run_draft()
+        self.assertEqual(self.sleep.call_args_list, [mock.call(5)])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_downloaded_result_with_a_malformed_segment_is_not_cached(self):  # F9
+        self.fake.download_text = json.dumps({"segments": [{"start": 0.0, "end": 1.0}], "turns": []})
+        with self.assertRaisesRegex(colab.ColabError, "segments"):
+            self.run_draft()
+        self.assertFalse(os.path.exists(self.draft_path()))
+        self.assertEqual(self.fake.server, set())
+
+    def test_cached_draft_with_a_malformed_segment_or_turn_is_a_colab_error(self):   # F9
+        bad_drafts = [
+            {"segments": [{"start": "0", "end": 4.0, "text": "x"}], "turns": []},
+            {"segments": [{"start": 0.0, "text": "x"}], "turns": []},
+            {"segments": [{"start": 0.0, "end": 4.0, "text": None}], "turns": []},
+            {"segments": ["x"], "turns": []},
+            {"segments": [{"start": 0.0, "end": float("nan"), "text": "x"}], "turns": []},
+            {"segments": [], "turns": [{"start": 0.0, "end": 1.0, "speaker": 0}]},
+            {"segments": [], "turns": [{"start": 0.0, "end": True, "speaker": "SPEAKER_00"}]},
+            {"segments": [], "turns": [{"end": 1.0, "speaker": "SPEAKER_00"}]},
+        ]
+        for bad in bad_drafts:
+            with self.subTest(bad=bad):
+                with open(self.draft_path(), "w", encoding="utf-8") as f:
+                    json.dump(bad, f)
+                with self.assertRaisesRegex(colab.ColabError, "colab_draft.json"):
+                    self.run_draft()
+        self.assertEqual(self.fake.calls, [])
+
     def test_second_run_while_locked_raises_without_starting_a_vm(self):
         os.makedirs(self.state)
         with open(os.path.join(self.state, "colab.lock"), "w") as held:
@@ -606,6 +682,39 @@ class BrokenTerminal(io.StringIO):
         return super().write(s)
 
 
+class ReentrantTerminal(io.StringIO):
+    """stdout re-entered by a signal handler mid-write: BufferedWriter raises RuntimeError."""
+    broken = False
+
+    def write(self, s):
+        if self.broken:
+            raise RuntimeError("reentrant call inside <_io.BufferedWriter name='<stdout>'>")
+        return super().write(s)
+
+
+class SayTest(unittest.TestCase):
+    def test_say_never_raises_whatever_stdout_does(self):                    # F4
+        for error in (OSError(5, "Input/output error"), RuntimeError("reentrant call")):
+            term = ReentrantTerminal()
+            term.write = mock.Mock(side_effect=error)
+            with redirect_stdout(term):
+                colab._say("x")
+
+
+class KillsTest(unittest.TestCase):
+    def test_signals_after_the_first_raise_are_held(self):                   # F5
+        kills = colab._Kills()
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                kills.handle(signal.SIGTERM, None)
+            kills.handle(signal.SIGHUP, None)       # still unwinding the first: must not raise
+            self.assertEqual(kills.pending, signal.SIGHUP)
+            with self.assertRaises(SystemExit) as cm:
+                with kills.hold():
+                    pass
+        self.assertEqual(cm.exception.code, 128 + signal.SIGHUP)
+
+
 class KillSignalTest(ColabCase):
     """A kill or a hangup goes through the same release path as an error."""
 
@@ -702,6 +811,37 @@ class KillSignalTest(ColabCase):
         with self.assertRaises(SystemExit):
             self.run_draft()
         self.assertNotIn("upload", self.fake.subcommands())
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_signal_message_on_a_reentrant_stdout_does_not_abort_the_release(self):   # F4
+        self.out = ReentrantTerminal()
+        self.kill_during("stop", signal.SIGTERM, break_terminal=True)
+        with self.assertRaises(SystemExit) as cm:
+            self.run_draft()
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_second_signal_before_the_release_starts_is_held(self):          # F5
+        real_hold = colab._Kills.hold
+        armed = []
+
+        def hold(kills):
+            if armed:                           # unwinding the first signal, before holding += 1
+                armed.clear()
+                os.kill(os.getpid(), signal.SIGHUP)
+            return real_hold(kills)
+
+        def first_kill():
+            armed.append(1)
+            os.kill(os.getpid(), signal.SIGTERM)
+        self.fake.during["exec"] = first_kill
+        with mock.patch.object(colab._Kills, "hold", hold):
+            with self.assertRaises(SystemExit):
+                self.run_draft()
+        self.assertEqual(armed, [])
+        self.assertEqual(self.fake.subcommands()[-1], "stop")
         self.assertEqual(self.fake.server, set())
         self.assertEqual(self.record(), [])
 

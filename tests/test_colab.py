@@ -525,6 +525,29 @@ class RunDraftTest(ColabCase):
         self.assertEqual(self.run_draft(), RESULT)
         self.assertEqual(self.fake.calls, [])
 
+    def test_cached_draft_of_another_length_raises_without_starting_a_vm(self):   # F1
+        with open(self.draft_path(), "w", encoding="utf-8") as f:
+            json.dump(RESULT, f)                          # audio_seconds 600.0
+        with self.assertRaises(colab.ColabError) as cm:
+            self.run_draft(duration=1200.0)
+        msg = str(cm.exception)
+        for needle in ("600", "1200", "colab_draft.json"):
+            self.assertIn(needle, msg)
+        self.assertEqual(self.fake.subcommands(), [])
+        self.assertTrue(os.path.exists(self.draft_path()))   # never deleted automatically
+
+    def test_cached_draft_within_2s_or_without_a_length_is_used(self):          # F1
+        with open(self.draft_path(), "w", encoding="utf-8") as f:
+            json.dump(RESULT, f)
+        self.assertEqual(self.run_draft(duration=601.9), RESULT)
+        self.assertEqual(self.run_draft(duration=598.1), RESULT)
+        self.assertEqual(self.run_draft(duration=0), RESULT)     # local length unknown
+        no_length = dict(RESULT, meta={"gpu": "Tesla T4"})
+        with open(self.draft_path(), "w", encoding="utf-8") as f:
+            json.dump(no_length, f)
+        self.assertEqual(self.run_draft(duration=1200.0), no_length)
+        self.assertEqual(self.fake.calls, [])
+
     def test_cached_run_still_releases_a_vm_left_in_the_record(self):
         with open(self.draft_path(), "w", encoding="utf-8") as f:
             json.dump(RESULT, f)

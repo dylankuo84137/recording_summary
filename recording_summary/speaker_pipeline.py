@@ -2,7 +2,9 @@
 
 Returns the same ``[(start_sec, text)]`` shape as ``api.transcribe_all`` so the summary step
 does not care which mode produced the transcript. Names never reach the text before the owner
-has confirmed them in ``speakers.tsv``.
+has confirmed them in ``speakers.tsv``, and both the correction caches and ``speakers.tsv`` are
+tied to the draft they came from (``speakers.draft_id``), so a redone draft is corrected and
+confirmed again instead of inheriting another draft's letters.
 """
 
 import os
@@ -13,6 +15,7 @@ from .pipeline import get_duration
 UNCORRECTED_NOTE = "（未校正：agy 校正失敗，以下為 Colab 草稿）"
 NO_SPEECH = "（這段沒有語音）"
 SPEAKERS_TSV = "speakers.tsv"
+DRAFT_SUFFIX = ".draft"          # speakers.tsv.draft: the draft id the table was written for
 
 
 class NeedsSpeakerNames(Exception):
@@ -28,14 +31,21 @@ def _mmss(start_sec):
     return f"{mins:02d}:{secs:02d}"
 
 
-def _load_cache(path, draft_lines):
-    """Cached corrected lines, or None on a miss (absent, unreadable, or ids differ from the draft)."""
+def _load_cache(path, draft_lines, draft):
+    """Cached corrected lines, or None on a miss.
+
+    A miss is an absent or unreadable file, one corrected from another draft (or from before
+    draft ids were recorded), or one whose line ids differ from this draft's.
+    """
     if not os.path.exists(path):
         return None
     try:
-        cached = speakers.load_lines(path)
+        cached_draft, cached = speakers.load_lines(path)
     except Exception as e:
         print(f"  警告：{os.path.basename(path)} 讀不了（{e}），重新校正", flush=True)
+        return None
+    if cached_draft != draft:
+        print(f"  警告：{os.path.basename(path)} 不是這份 Colab 草稿的校正結果，重新校正", flush=True)
         return None
     if [l.id for l in cached] != [l.id for l in draft_lines]:
         print(f"  警告：{os.path.basename(path)} 與這次的草稿對不上，重新校正", flush=True)
@@ -43,7 +53,7 @@ def _load_cache(path, draft_lines):
     return cached
 
 
-def _correct_chunks(chunks, parts, chunk_dir, context, source_langs, correct_model):
+def _correct_chunks(chunks, parts, chunk_dir, context, source_langs, correct_model, draft):
     """Per chunk: (lines, uncorrected). Caches successful corrections as corrected_NNN.json."""
     results = []
     for (chunk_index, start_sec, filepath), draft_lines in zip(chunks, parts):
@@ -52,7 +62,7 @@ def _correct_chunks(chunks, parts, chunk_dir, context, source_langs, correct_mod
             results.append(([], False))
             continue
         cache_file = os.path.join(chunk_dir, f"corrected_{chunk_index:03d}.json")
-        cached = _load_cache(cache_file, draft_lines)
+        cached = _load_cache(cache_file, draft_lines, draft)
         if cached is not None:
             print(f"  [cached] 校正 {when}", flush=True)
             results.append((cached, False))
@@ -71,7 +81,7 @@ def _correct_chunks(chunks, parts, chunk_dir, context, source_langs, correct_mod
             continue
         print(f"✓ ({len(fixed)} 行，{done} 行已校正)", flush=True)
         try:
-            speakers.save_lines(cache_file, fixed)
+            speakers.save_lines(cache_file, fixed, draft)
         except OSError as e:       # the correction itself is good; only the cache is lost
             print(f"  警告：寫不了 {os.path.basename(cache_file)}（{e}），下次會重新校正", flush=True)
         results.append((fixed, False))
@@ -86,23 +96,63 @@ def _tsv_covers(path, all_lines):
     return set(speakers.letters_in(all_lines)) <= have
 
 
-def _confirmed_names(work_dir, all_lines, context, names_model, interactive):
+def _tsv_draft(path):
+    """Draft id recorded beside speakers.tsv, or None when the sidecar is missing or unreadable."""
+    try:
+        with open(path + DRAFT_SUFFIX, encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return None
+
+
+def _set_aside(path):
+    """Move a stale speakers.tsv to speakers.tsv.bak (replacing an older one); never delete it."""
+    bak = path + ".bak"
+    try:
+        os.replace(path, bak)
+    except OSError as e:
+        raise colab.ColabError(f"無法把舊的 {SPEAKERS_TSV} 移到 {os.path.basename(bak)}：{e}") from None
+    print(f"  警告：{SPEAKERS_TSV} 不是這份 Colab 草稿的名單，已移到 {bak}，重新提出名單並請再確認一次",
+          flush=True)
+
+
+def _write_tsv(path, all_lines, proposals, draft):
+    """Write speakers.tsv, then its draft sidecar; a write failure is a Colab-step failure."""
+    try:
+        speakers.write_speakers_tsv(path, all_lines, proposals)
+    except OSError as e:
+        raise colab.ColabError(f"寫不了 {SPEAKERS_TSV}：{e}") from None
+    try:
+        with open(path + DRAFT_SUFFIX, "w", encoding="utf-8") as f:
+            f.write(draft + "\n")
+    except OSError as e:
+        raise colab.ColabError(f"寫不了 {SPEAKERS_TSV}{DRAFT_SUFFIX}：{e}") from None
+
+
+def _confirmed_names(work_dir, all_lines, context, names_model, interactive, draft):
     path = os.path.join(work_dir, SPEAKERS_TSV)
-    if not (os.path.exists(path) and _tsv_covers(path, all_lines)):
-        # missing, or stale (an earlier run saw fewer speakers): propose again and ask again
+    current = (os.path.exists(path) and _tsv_draft(path) == draft and _tsv_covers(path, all_lines))
+    if not current:
+        # missing; from another draft (or no sidecar); or an earlier run saw fewer speakers:
+        # set the old table aside, propose again and ask again
+        if os.path.exists(path):
+            _set_aside(path)
         try:
             proposals = speakers.parse_proposals(
                 agy.propose_speaker_names(names_model, speakers.format_segment(all_lines, {}), context, work_dir))
         except Exception as e:
             print(f"  ✗ 說話者名字建議失敗，建議欄留空：{e}", flush=True)
             proposals = {}
-        speakers.write_speakers_tsv(path, all_lines, proposals)
+        _write_tsv(path, all_lines, proposals, draft)
         print(f"  已寫入 {path}（{len(speakers.letters_in(all_lines))} 位說話者）", flush=True)
     names = speakers.read_confirmed_names(path)
     if names is not None:
         return names
     if interactive:
-        return speakers.confirm_in_terminal(path)
+        try:
+            return speakers.confirm_in_terminal(path)
+        except OSError as e:
+            raise colab.ColabError(f"寫不了 {SPEAKERS_TSV}：{e}") from None
     raise NeedsSpeakerNames(path)
 
 
@@ -115,11 +165,12 @@ def transcribe_with_speakers(audio_file, chunks, chunk_dir, work_dir, context, c
     """
     raw = colab.run_draft(audio_file, work_dir, speakers.whisper_prompt(context_answers), gpu,
                           get_duration(audio_file))
-    draft = speakers.split_by_chunk(speakers.build_lines(raw), chunk_seconds, len(chunks))
-    corrected = _correct_chunks(chunks, draft, chunk_dir, context, source_langs, correct_model)
+    draft = speakers.draft_id(raw)
+    parts = speakers.split_by_chunk(speakers.build_lines(raw), chunk_seconds, len(chunks))
+    corrected = _correct_chunks(chunks, parts, chunk_dir, context, source_langs, correct_model, draft)
 
     all_lines = [l for lines, _ in corrected for l in lines]
-    names = _confirmed_names(work_dir, all_lines, context, names_model, interactive) if all_lines else {}
+    names = _confirmed_names(work_dir, all_lines, context, names_model, interactive, draft) if all_lines else {}
 
     transcripts = []
     for (_, start_sec, _), (lines, uncorrected) in zip(chunks, corrected):

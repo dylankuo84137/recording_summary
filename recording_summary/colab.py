@@ -34,6 +34,7 @@ disk; the CLI's file lock fails on NFS, which once left a VM running with no loc
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -57,6 +58,7 @@ REMOTE_RESULT = "/content/out/result.json"
 JOB_DONE = "[job] DONE"                 # colab_job.py's last line; `colab exec` exits 0 either way
 INSTALL_DONE = "Installation Complete"  # `colab install` also exits 0 when pip fails on the VM
 CLAIM_RETRY_SEC = 5
+LENGTH_TOLERANCE_SEC = 2                # cached draft vs this audio: beyond this the draft is stale
 ERROR_TAIL = 300
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -272,6 +274,10 @@ def _exclusive(state):
         os.close(fd)        # closing the descriptor releases the lock
 
 
+def _number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def _read_draft(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -480,7 +486,9 @@ def _release_leftovers_only():
 def run_draft(audio_path, work_dir, prompt, gpu="T4", duration=0.0):
     """Return the raw Colab result ``{"meta", "segments", "turns"}`` for the whole recording.
 
-    Cached as ``work_dir/colab_draft.json``. Raises ``ColabError`` (reason in Chinese) when the
+    Cached as ``work_dir/colab_draft.json``; a cached draft whose ``meta.audio_seconds`` differs
+    from ``duration`` by more than 2 s is stale and raises ``ColabError`` without starting a VM.
+    Raises ``ColabError`` (reason in Chinese) when the
     draft cannot be produced, and ``SystemExit`` on SIGTERM/SIGHUP; the VM this call started is
     released on every way out except SIGKILL.
     """
@@ -489,11 +497,26 @@ def run_draft(audio_path, work_dir, prompt, gpu="T4", duration=0.0):
         return _run_draft(audio_path, work_dir, prompt, gpu, duration, kills)
 
 
+def _check_length(raw, duration):
+    """A cached draft of audio more than 2 s longer or shorter than this one is stale.
+
+    Never redone automatically: a metadata quirk must not cost a VM run.
+    """
+    meta = raw.get("meta")
+    cached = meta.get("audio_seconds") if isinstance(meta, dict) else None
+    if not (duration > 0 and _number(cached)):
+        return
+    if abs(cached - duration) > LENGTH_TOLERANCE_SEC:
+        raise ColabError(f"{DRAFT_FILE} 是 {cached:.1f} 秒音檔的結果，這次的音檔是 {duration:.1f} 秒；"
+                         f"若音檔換過，請刪掉 {DRAFT_FILE} 後重跑")
+
+
 def _run_draft(audio_path, work_dir, prompt, gpu, duration, kills):
     draft_path = os.path.join(work_dir, DRAFT_FILE)
     if os.path.exists(draft_path):
         raw = _read_draft(draft_path)
         _release_leftovers_only()
+        _check_length(raw, duration)
         return raw
 
     if gpu not in GPUS:     # the CLI silently turns an unknown GPU name into an A100

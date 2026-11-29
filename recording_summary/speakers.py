@@ -5,6 +5,7 @@ Pure logic only. The Colab VM returns whole-recording ``segments`` (Breeze-ASR t
 chunk-sized drafts to agy for correction, and renders the named transcript.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,17 @@ class Line:
     speaker: str          # letter label such as "B"
     text: str
     corrected: bool = False
+
+
+def draft_id(raw: dict) -> str:
+    """Fingerprint of a Colab draft: 16 hex chars of the sha1 of its segments and turns.
+
+    Correction caches and speakers.tsv record it, so a redone draft (pyannote may number the
+    voices differently) never inherits text or names that were tied to another draft's letters.
+    """
+    canon = json.dumps({"segments": raw["segments"], "turns": raw["turns"]},
+                       sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(canon.encode("utf-8")).hexdigest()[:16]
 
 
 def hms(sec: float) -> str:
@@ -129,12 +141,16 @@ def format_segment(lines: list[Line], names: dict[str, str]) -> str:
     return "\n".join(f"[{hms(s)}] {display_name(spk, names)}：{t}" for s, spk, t, _ in rows)
 
 
-def save_lines(path: str, lines: list[Line]) -> None:
-    """Write atomically (temp file, then rename) so an interrupted save never leaves a truncated file."""
+def save_lines(path: str, lines: list[Line], draft: str) -> None:
+    """Write ``{"draft": id, "lines": [...]}`` atomically (temp file, then rename).
+
+    ``draft`` is the ``draft_id`` the lines were corrected from; an interrupted save never
+    leaves a truncated file.
+    """
     tmp = path + ".part"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump([asdict(l) for l in lines], f, ensure_ascii=False, indent=1)
+            json.dump({"draft": draft, "lines": [asdict(l) for l in lines]}, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -142,9 +158,13 @@ def save_lines(path: str, lines: list[Line]) -> None:
         raise
 
 
-def load_lines(path: str) -> list[Line]:
+def load_lines(path: str) -> tuple[str | None, list[Line]]:
+    """``(draft id, lines)``; a list-shaped file from before draft ids has the id None."""
     with open(path, encoding="utf-8") as f:
-        return [Line(**d) for d in json.load(f)]
+        data = json.load(f)
+    if isinstance(data, list):
+        return None, [Line(**d) for d in data]
+    return data.get("draft"), [Line(**d) for d in data["lines"]]
 
 
 def whisper_prompt(context_answers: dict) -> str:

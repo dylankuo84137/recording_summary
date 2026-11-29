@@ -1,5 +1,7 @@
 """Tests for speaker draft lines, chunk splitting, correction parsing and transcript text."""
 
+import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -85,16 +87,38 @@ class SpeakersTest(unittest.TestCase):
         self.assertFalse(any(not row.strip() for row in out.split("\n")))
         self.assertGreater(len(out.split("\n")), 1)
 
-    def test_lines_round_trip_through_json(self):
+    def test_lines_round_trip_through_json_with_their_draft_id(self):
         lines = [Line("L0001", 0.5, 4.25, "A", "華德福學校", True), Line("L0002", 4.25, 9.0, "27", "由醫師面")]
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "lines.json")
-            speakers.save_lines(path, lines)
+            speakers.save_lines(path, lines, "0123456789abcdef")
             with open(path, encoding="utf-8") as f:
-                self.assertIn("華德福學校", f.read())   # ensure_ascii=False
-            back = speakers.load_lines(path)
+                text = f.read()
+            self.assertIn("華德福學校", text)   # ensure_ascii=False
+            self.assertEqual(json.loads(text)["draft"], "0123456789abcdef")
+            draft, back = speakers.load_lines(path)
+        self.assertEqual(draft, "0123456789abcdef")
         self.assertEqual(back, lines)
         self.assertTrue(all(isinstance(l, Line) for l in back))
+
+    def test_list_shaped_cache_from_before_draft_ids_loads_without_an_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "lines.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump([{"id": "L0001", "start": 0, "end": 1, "speaker": "A", "text": "舊", "corrected": True}], f)
+            self.assertEqual(speakers.load_lines(path), (None, [Line("L0001", 0, 1, "A", "舊", True)]))
+
+    def test_draft_id_fingerprints_segments_and_turns_only(self):
+        raw = {"meta": {"gpu": "T4"}, **RAW}
+        expected = hashlib.sha1(json.dumps({"segments": RAW["segments"], "turns": RAW["turns"]},
+                                           sort_keys=True, ensure_ascii=False,
+                                           separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+        self.assertEqual(speakers.draft_id(raw), expected)
+        self.assertRegex(expected, r"^[0-9a-f]{16}$")
+        self.assertEqual(speakers.draft_id({**raw, "meta": {"gpu": "L4"}}), expected)   # meta ignored
+        merged = {"segments": RAW["segments"],
+                  "turns": [dict(t, speaker="SPEAKER_00") for t in RAW["turns"]]}
+        self.assertNotEqual(speakers.draft_id(merged), expected)   # pyannote numbered voices differently
 
     def test_display_name_falls_back_to_label_and_dash_means_attendee(self):
         self.assertEqual(speakers.display_name("B", {}), "說話者B")
@@ -118,12 +142,12 @@ class SpeakersTest(unittest.TestCase):
         old = [Line("L0001", 0, 1, "A", "舊")]
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "lines.json")
-            speakers.save_lines(path, old)
+            speakers.save_lines(path, old, "d1")
             self.assertEqual(os.listdir(d), ["lines.json"])             # no .part left behind
             with mock.patch("recording_summary.speakers.json.dump", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
-                    speakers.save_lines(path, [Line("L0001", 0, 1, "A", "新")])
-            self.assertEqual(speakers.load_lines(path), old)             # old file untouched
+                    speakers.save_lines(path, [Line("L0001", 0, 1, "A", "新")], "d2")
+            self.assertEqual(speakers.load_lines(path), ("d1", old))     # old file untouched
             self.assertEqual(os.listdir(d), ["lines.json"])
 
     def test_format_segment_starts_new_row_at_80_char_cap(self):

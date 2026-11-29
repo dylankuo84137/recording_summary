@@ -1,0 +1,522 @@
+"""Tests for the Colab draft runner; subprocess is mocked, no VM is ever started."""
+
+import ast
+import fcntl
+import importlib.util
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from recording_summary import colab
+
+FAKE_COLAB = "/fake/bin/colab"
+NOTICE = ("[colab] A new version of Colab CLI is available: 0.8.0 (current: 0.7.5)\n"
+          "[colab] Run 'colab update' to update.\n"
+          "[colab] To silence this check, set \"enable_update_check\": false in settings.json\n")
+NEW_VM = "gpu-t4-new"
+RESULT = {"meta": {"gpu": "Tesla T4", "audio_seconds": 600.0,
+                   "asr_model": "MediaTek-Research/Breeze-ASR-25",
+                   "diarization_model": "pyannote/speaker-diarization-community-1",
+                   "timing": {"total": 222.8}},
+          "segments": [{"start": 0.0, "end": 4.0, "text": "我們知道的故事嘛"}],
+          "turns": [{"start": 0.0, "end": 4.2, "speaker": "SPEAKER_02"}]}
+
+
+def pkg_path(name):
+    return os.path.join(os.path.dirname(os.path.abspath(colab.__file__)), name)
+
+
+def done(cmd, stdout="", stderr=NOTICE, code=0):
+    return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr=stderr)
+
+
+class FakeColab:
+    """Stands in for subprocess.run: a server-side set of VMs plus the CLI's local sessions.
+
+    ``stop -s NAME`` only releases a VM the CLI recorded locally, like the real CLI, so a
+    ``new`` that fails after the server assigned the VM can only be cleaned up by unassign.
+    """
+
+    def __init__(self, colab_py, server=()):
+        self.colab_py = colab_py
+        self.server = set(server)
+        self.sessions = {}            # CLI-local session name -> endpoint
+        self.calls = []
+        self.failing = {}             # subcommand or helper action -> after_create
+        self.fail_stderr = "Traceback (most recent call last):\nRuntimeError: boom"
+        self.during = {}              # subcommand -> hook run before it answers
+        self.new_adds_vm = True
+        self.hide_new_vm_once = False
+        self.exec_stdout = "[job] decode: 3.1s\n[job] DONE {}\n"
+        self.exec_stderr = NOTICE
+        self.download_text = json.dumps(RESULT, ensure_ascii=False)
+
+    def fail(self, name, after_create=False):
+        self.failing[name] = after_create
+
+    def __call__(self, cmd, **kw):
+        cmd = list(cmd)
+        self.calls.append((cmd, kw))
+        if cmd[0] == self.colab_py:
+            return self._helper(cmd)
+        assert cmd[0] == FAKE_COLAB and cmd[1] == "--config", cmd
+        sub, name = cmd[3], cmd[5]
+        if sub in self.during:
+            self.during[sub]()
+        if sub in self.failing:
+            if sub == "new" and self.failing[sub]:
+                self.server.add(NEW_VM)       # assigned server-side, never saved locally
+            return done(cmd, stdout="[colab] Error", stderr=NOTICE + self.fail_stderr, code=1)
+        if sub == "new" and self.new_adds_vm:
+            self.server.add(NEW_VM)
+            self.sessions[name] = NEW_VM
+        elif sub == "stop" and name in self.sessions:
+            self.server.discard(self.sessions.pop(name))
+        elif sub == "exec":
+            return done(cmd, stdout=self.exec_stdout, stderr=self.exec_stderr)
+        elif sub == "download":
+            with open(cmd[-1], "w", encoding="utf-8") as f:
+                f.write(self.download_text)
+        return done(cmd)
+
+    def _helper(self, cmd):
+        assert cmd[1:3] == ["-I", pkg_path("colab_assignments.py")], cmd
+        action = cmd[3]
+        if action in self.failing:
+            return done(cmd, stderr="Traceback ...\nRefreshError: invalid_grant", code=1)
+        if action == "list":
+            listed = set(self.server)
+            if self.hide_new_vm_once and NEW_VM in listed:
+                self.hide_new_vm_once = False
+                listed.discard(NEW_VM)
+            return done(cmd, stdout=json.dumps(sorted(listed)) + "\n", stderr="")
+        assert action == "unassign", cmd
+        self.server -= set(cmd[4:])
+        return done(cmd, stderr="")
+
+    # -- views -------------------------------------------------------------------------------
+    def cli_calls(self):
+        return [c for c, _ in self.calls if c[0] == FAKE_COLAB]
+
+    def subcommands(self):
+        return [c[3] for c in self.cli_calls()]
+
+    def cli(self, sub):
+        return [c for c in self.cli_calls() if c[3] == sub]
+
+    def helper_calls(self, action=None):
+        return [c for c, _ in self.calls
+                if c[0] == self.colab_py and (action is None or c[3] == action)]
+
+    def unassigned(self):
+        return [ep for c in self.helper_calls("unassign") for ep in c[4:]]
+
+
+class RunDraftTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.state = os.path.join(self.tmp, "state")
+        self.work = os.path.join(self.tmp, "work")
+        os.makedirs(self.work)
+        audio_dir = os.path.join(self.tmp, "錄音 資料")
+        os.makedirs(audio_dir)
+        self.audio = os.path.join(audio_dir, "11月25日 1432-教師會談冬季螺旋.m4a")
+        open(self.audio, "wb").close()
+        self.token = os.path.join(self.tmp, "hf_token")
+        with open(self.token, "w") as f:
+            f.write("hf_test\n")
+        self.colab_py = os.path.join(self.tmp, "colab-python")
+        open(self.colab_py, "w").close()
+
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.dict(os.environ, {"RECORDING_SUMMARY_STATE": self.state,
+                                     "HF_TOKEN_FILE": self.token,
+                                     "COLAB_PYTHON": self.colab_py}).start()
+        self.which = mock.patch.object(colab.shutil, "which", return_value=FAKE_COLAB).start()
+        self.sleep = mock.patch.object(colab.time, "sleep").start()
+        self.fake = FakeColab(self.colab_py)
+        mock.patch.object(colab.subprocess, "run", self.fake).start()
+        self.out = io.StringIO()
+
+    def run_draft(self, prompt="提示", **kw):
+        kw.setdefault("duration", 600)
+        with redirect_stdout(self.out):
+            return colab.run_draft(self.audio, self.work, prompt, **kw)
+
+    def record(self):
+        with open(os.path.join(self.state, "colab-owned.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def write_record(self, endpoints):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "colab-owned.json"), "w", encoding="utf-8") as f:
+            json.dump(endpoints, f)
+
+    def draft_path(self):
+        return os.path.join(self.work, colab.DRAFT_FILE)
+
+    # -- the normal run --------------------------------------------------------------------
+    def test_success_runs_steps_in_order_and_releases_vm(self):
+        raw = self.run_draft()
+        self.assertEqual(self.fake.subcommands(),
+                         ["new", "upload", "upload", "upload", "install", "exec", "download", "stop"])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(raw["segments"][0]["text"], "我們知道的故事嘛")
+        self.assertTrue(os.path.exists(os.path.join(self.work, "colab_draft.json")))
+        self.assertFalse(os.path.exists(self.draft_path() + ".part"))
+        self.assertEqual(self.record(), [])
+        self.assertIn("已釋放 VM", self.out.getvalue())
+
+    def test_every_cli_call_uses_local_config_and_one_session_name(self):
+        self.run_draft()
+        config = os.path.join(self.state, "colab-sessions.json")
+        names = set()
+        for cmd in self.fake.cli_calls():
+            self.assertEqual(cmd[1:3], ["--config", config])
+            self.assertEqual(cmd[4], "-s")
+            names.add(cmd[5])
+        name, = names
+        self.assertRegex(name, r"^rs-\d{8}-\d{6}$")
+        self.assertEqual(self.fake.cli("new")[0][6:], ["--gpu", "T4"])
+        self.assertEqual(self.fake.cli("install")[0][6:], ["pyannote.audio>=4.1,<5"])
+        _, kw = self.fake.calls[0]
+        self.assertEqual((kw["capture_output"], kw["text"], kw["stdin"]),
+                         (True, True, subprocess.DEVNULL))
+
+    def test_uploads_audio_token_and_prompt_to_fixed_remote_paths(self):
+        prompts = []
+
+        def read(path):
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        self.fake.during["upload"] = lambda: prompts.append(
+            [read(c[6]) for c in self.fake.cli("upload") if c[7] == "/content/prompt.txt"])
+        self.run_draft(prompt="教師會：冬季螺旋。阿明老師。")
+        uploads = [c[6:] for c in self.fake.cli("upload")]
+        self.assertEqual([u[1] for u in uploads], ["/content/in.m4a", "/content/hf_token",
+                                                   "/content/prompt.txt"])
+        self.assertEqual(uploads[1][0], self.token)
+        self.assertEqual(prompts[-1], ["教師會：冬季螺旋。阿明老師。"])
+        self.assertFalse(os.path.exists(uploads[2][0]))      # temp prompt file is removed
+
+    def test_empty_prompt_is_not_uploaded(self):
+        self.run_draft(prompt="")
+        self.assertEqual([c[7] for c in self.fake.cli("upload")],
+                         ["/content/in.m4a", "/content/hf_token"])
+
+    def test_audio_path_with_spaces_and_chinese_is_one_argument(self):   # Review Focus 1
+        self.run_draft()
+        first = self.fake.cli("upload")[0]
+        self.assertEqual(first[6:], [self.audio, "/content/in.m4a"])
+
+    def test_exec_timeout_scales_with_duration(self):                    # Review Focus 5
+        self.assertEqual(colab.exec_timeout(600), 1260)
+        self.assertEqual(colab.exec_timeout(14400), 9540)
+        self.run_draft(duration=600)
+        exec_cmd, = self.fake.cli("exec")
+        self.assertEqual(exec_cmd[6:], ["--timeout", "1260", "-f", pkg_path("colab_job.py")])
+        self.assertTrue(os.path.isfile(exec_cmd[-1]))
+
+    def test_claim_is_recorded_before_anything_else_runs_on_the_vm(self):
+        seen = []
+        self.fake.during["upload"] = lambda: seen.append(self.record())
+        self.run_draft()
+        self.assertEqual(seen[0], [NEW_VM])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "colab-owned.json.part")))
+
+    # -- failures: our VM is always released, nothing else is touched ----------------------
+    def test_new_failing_after_creating_vm_still_releases_it(self):    # the pilot's NFS-lock failure
+        self.fake.fail("new", after_create=True)
+        with self.assertRaises(colab.ColabError):
+            self.run_draft(prompt="")
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.record(), [])
+        self.assertNotIn("upload", self.fake.subcommands())
+
+    def test_new_failing_without_a_vm_raises_and_releases_nothing(self):
+        self.fake.fail("new")
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertEqual(self.fake.unassigned(), [])
+        self.sleep.assert_not_called()
+
+    def test_exec_failure_stops_vm_and_raises(self):
+        self.fake.fail("exec")
+        self.fake.fail_stderr = "Traceback (most recent call last):\nTimeoutError: timed out"
+        with self.assertRaises(colab.ColabError) as cm:
+            self.run_draft()
+        self.assertIn("TimeoutError: timed out", str(cm.exception))
+        self.assertNotIn("A new version", str(cm.exception))
+        self.assertEqual(self.fake.subcommands()[-1], "stop")
+        self.assertNotIn("download", self.fake.subcommands())
+        self.assertEqual(self.fake.server, set())
+        self.assertFalse(os.path.exists(self.draft_path()))
+
+    def test_job_that_failed_on_the_vm_is_an_error_although_exec_exits_0(self):
+        # `colab exec` turns a remote exception into kernel output, not an exit code.
+        self.fake.exec_stdout = "[job] decode: 3.1s\n"
+        self.fake.exec_stderr = NOTICE + "SystemExit: /content/hf_token missing\n"
+        with self.assertRaises(colab.ColabError) as cm:
+            self.run_draft()
+        self.assertIn("hf_token missing", str(cm.exception))
+        self.assertNotIn("download", self.fake.subcommands())
+        self.assertEqual(self.fake.server, set())
+
+    def test_unreadable_result_is_not_cached(self):
+        self.fake.download_text = '{"segments": ['
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertFalse(os.path.exists(self.draft_path()))
+        self.assertFalse(os.path.exists(self.draft_path() + ".part"))
+        self.assertEqual(self.fake.server, set())
+
+    def test_stop_failure_still_unassigns_the_vm(self):
+        self.fake.fail("stop")
+        raw = self.run_draft()
+        self.assertEqual(raw, RESULT)
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_vm_started_elsewhere_during_the_run_is_not_touched(self):
+        self.fake.during["exec"] = lambda: self.fake.server.add("browser-vm")
+        self.fake.fail("stop")             # force the unassign path to look at the listing
+        self.run_draft()
+        self.assertEqual(self.fake.server, {"browser-vm"})
+        self.assertNotIn("browser-vm", self.fake.unassigned())
+
+    def test_preexisting_vm_is_not_touched(self):
+        self.fake.server = {"mine-before"}
+        self.fake.fail("exec")
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertEqual(self.fake.server, {"mine-before"})
+        self.assertNotIn("mine-before", self.fake.unassigned())
+        self.assertEqual(self.record(), [])
+
+    def test_leftover_from_interrupted_run_is_released_first(self):
+        self.write_record(["gpu-old"])
+        self.fake.server = {"gpu-old", "mine-before"}
+        self.run_draft()
+        order = [c[3] if c[0] == FAKE_COLAB else f"helper-{c[3]}" for c, _ in self.fake.calls]
+        self.assertLess(order.index("helper-unassign"), order.index("new"))
+        self.assertEqual(self.fake.helper_calls("unassign")[0][4:], ["gpu-old"])
+        self.assertEqual(self.fake.server, {"mine-before"})
+        self.assertEqual(self.record(), [])
+
+    def test_leftover_already_gone_is_dropped_without_unassign(self):
+        self.write_record(["gpu-gone"])
+        self.run_draft()
+        self.assertNotIn("gpu-gone", self.fake.unassigned())
+        self.assertEqual(self.record(), [])
+
+    def test_leftover_that_cannot_be_released_blocks_a_new_vm(self):
+        self.write_record(["gpu-old"])
+        self.fake.server = {"gpu-old"}
+        self.fake.fail("unassign")
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertNotIn("new", self.fake.subcommands())
+        self.assertEqual(self.record(), ["gpu-old"])
+
+    def test_slow_listing_is_retried_after_5s(self):
+        self.fake.hide_new_vm_once = True
+        self.run_draft()
+        self.sleep.assert_called_once_with(5)
+        self.assertEqual(self.fake.server, set())
+        self.assertIn("upload", self.fake.subcommands())
+
+    def test_vm_that_never_shows_up_in_the_listing_stops_the_run(self):
+        self.fake.new_adds_vm = False
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertNotIn("upload", self.fake.subcommands())
+        self.assertEqual(self.fake.subcommands()[-1], "stop")
+
+    def test_listing_failure_right_after_new_stops_the_run_and_stops_the_session(self):
+        self.fake.during["new"] = lambda: self.fake.fail("list")
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertNotIn("upload", self.fake.subcommands())
+        self.assertEqual(self.fake.subcommands()[-1], "stop")
+        self.assertEqual(self.fake.server, set())          # `colab stop` released it
+        self.assertIn("colab sessions", self.out.getvalue())
+
+    def test_interrupt_during_new_still_claims_and_releases(self):
+        def interrupted():
+            self.fake.server.add(NEW_VM)
+            raise KeyboardInterrupt
+        self.fake.during["new"] = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_draft()
+        self.assertEqual(self.fake.unassigned(), [NEW_VM])
+        self.assertEqual(self.fake.server, set())
+        self.assertEqual(self.record(), [])
+
+    def test_release_failure_keeps_vm_in_record_without_masking_the_error(self):
+        self.fake.fail("exec")
+        self.fake.fail_stderr = "RuntimeError: CUDA out of memory"
+        self.fake.during["stop"] = lambda: (self.fake.fail("stop"), self.fake.fail("list"))
+        with self.assertRaises(colab.ColabError) as cm:
+            self.run_draft()
+        self.assertIn("CUDA out of memory", str(cm.exception))
+        self.assertEqual(self.record(), [NEW_VM])
+        self.assertIn("colab sessions", self.out.getvalue())
+
+    def test_release_failure_after_a_good_run_raises_and_keeps_the_draft(self):
+        self.fake.during["stop"] = lambda: (self.fake.fail("stop"), self.fake.fail("unassign"))
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        self.assertEqual(self.record(), [NEW_VM])
+        self.assertTrue(os.path.exists(self.draft_path()))
+
+    def test_second_run_while_locked_raises_without_starting_a_vm(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "colab.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(colab.ColabError, "另一個 --speakers 正在使用 Colab"):
+                self.run_draft()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_lock_is_released_after_a_run(self):
+        self.fake.fail("exec")
+        with self.assertRaises(colab.ColabError):
+            self.run_draft()
+        with open(os.path.join(self.state, "colab.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)   # would raise if still held
+
+    # -- cache and prerequisites -------------------------------------------------------------
+    def test_cached_draft_skips_colab_entirely(self):
+        with open(self.draft_path(), "w", encoding="utf-8") as f:
+            json.dump(RESULT, f)
+        self.which.return_value = None
+        self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_cached_run_still_releases_a_vm_left_in_the_record(self):
+        with open(self.draft_path(), "w", encoding="utf-8") as f:
+            json.dump(RESULT, f)
+        self.write_record([NEW_VM])
+        self.fake.server = {NEW_VM, "browser-vm"}
+        self.assertEqual(self.run_draft(), RESULT)
+        self.assertEqual(self.fake.server, {"browser-vm"})
+        self.assertEqual(self.fake.subcommands(), [])
+        self.assertEqual(self.record(), [])
+
+    def test_missing_colab_or_token_raises_before_any_vm(self):
+        self.which.return_value = None
+        with self.assertRaisesRegex(colab.ColabError, "colab"):
+            self.run_draft()
+        self.which.return_value = FAKE_COLAB
+        os.remove(self.token)
+        with self.assertRaisesRegex(colab.ColabError, "HF token"):
+            self.run_draft()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_missing_colab_python_raises_before_any_vm(self):
+        os.remove(self.colab_py)
+        with self.assertRaisesRegex(colab.ColabError, "Python"):
+            self.run_draft()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_colab_python_defaults_to_the_one_beside_the_real_colab(self):
+        os.environ.pop("COLAB_PYTHON")
+        bin_dir = os.path.join(self.tmp, "venv", "bin")
+        os.makedirs(bin_dir)
+        real = os.path.join(bin_dir, "colab")
+        open(real, "w").close()
+        os.symlink(os.path.join(self.tmp, "base-python"), os.path.join(bin_dir, "python"))
+        link = os.path.join(self.tmp, "colab-link")
+        os.symlink(real, link)
+        self.which.return_value = link
+        self.assertEqual(colab._colab_python(link), os.path.join(bin_dir, "python"))
+
+    def test_unsupported_gpu_raises_before_any_vm(self):
+        with self.assertRaises(colab.ColabError):
+            self.run_draft(gpu="H100")
+        self.assertEqual(self.fake.calls, [])
+
+    def test_l4_is_passed_through(self):
+        self.run_draft(gpu="L4")
+        self.assertEqual(self.fake.cli("new")[0][6:], ["--gpu", "L4"])
+
+
+class AssignmentsHelperTest(unittest.TestCase):
+    """colab_assignments.py against a stand-in colab_cli; it never talks to Colab."""
+
+    def load_helper(self, client):
+        common = types.ModuleType("colab_cli.common")
+        common.state = types.SimpleNamespace(auth_provider=None, client=client)
+        pkg = types.ModuleType("colab_cli")
+        pkg.common = common
+        mock.patch.dict(sys.modules, {"colab_cli": pkg, "colab_cli.common": common}).start()
+        self.addCleanup(mock.patch.stopall)
+        spec = importlib.util.spec_from_file_location("colab_assignments_under_test",
+                                                      pkg_path("colab_assignments.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module, common.state
+
+    def test_list_prints_sorted_endpoints_as_json(self):
+        client = mock.Mock()
+        client.list_assignments.return_value = [types.SimpleNamespace(endpoint="b"),
+                                                types.SimpleNamespace(endpoint="a")]
+        helper, state = self.load_helper(client)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            helper.main(["list"])
+        self.assertEqual(json.loads(out.getvalue()), ["a", "b"])
+        self.assertEqual(state.auth_provider, "oauth2")
+
+    def test_unassign_tries_every_endpoint_and_exits_nonzero_on_any_failure(self):
+        client = mock.Mock()
+        client.unassign.side_effect = [RuntimeError("409"), None]
+        helper, _ = self.load_helper(client)
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                helper.main(["unassign", "x", "y"])
+        self.assertNotIn(cm.exception.code, (0, None))
+        self.assertEqual([c.args for c in client.unassign.call_args_list], [("x",), ("y",)])
+
+    def test_unknown_command_exits_nonzero(self):
+        helper, _ = self.load_helper(mock.Mock())
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                helper.main(["unassign"])
+        self.assertNotIn(cm.exception.code, (0, None))
+
+
+class VmScriptsTest(unittest.TestCase):
+    def test_vm_job_and_helper_are_valid_python(self):
+        for name in ("colab_job.py", "colab_assignments.py"):
+            with open(pkg_path(name), encoding="utf-8") as f:
+                ast.parse(f.read())
+
+    def test_vm_job_uses_the_agreed_generate_kwargs_and_paths(self):
+        with open(pkg_path("colab_job.py"), encoding="utf-8") as f:
+            src = f.read()
+        for needle in ('"condition_on_prev_tokens": True', '"compression_ratio_threshold": 2.4',
+                       '"logprob_threshold": -1.0', '"no_speech_threshold": 0.6',
+                       '"temperature": (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)', '"all-segments"',
+                       "/content/hf_token", "/content/prompt.txt", "/content/out",
+                       "MediaTek-Research/Breeze-ASR-25",
+                       "pyannote/speaker-diarization-community-1", colab.JOB_DONE):
+            self.assertIn(needle, src)
+        self.assertTrue(re.search(r"get_prompt_ids\(.*\)\)\s*>\s*PROMPT_MAX_TOKENS", src))
+
+
+if __name__ == "__main__":
+    unittest.main()

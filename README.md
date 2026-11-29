@@ -138,7 +138,8 @@ It works with the agy backend only; `--speakers --backend openrouter` prints
 1. **Colab draft** — one Colab GPU VM runs Breeze-ASR-25 (transcription) and pyannote (diarization)
    over the whole recording. The result is cached as `colab_draft.json`.
 2. **agy correction** — each audio chunk's draft is corrected by agy against the audio itself; results
-   are cached as `audio_chunks/corrected_NNN.json`.
+   are cached as `audio_chunks/corrected_NNN.json`. They hold speaker letters, not names, so renaming a
+   speaker never needs a new correction.
 3. **Name proposals** — agy proposes a name for each speaker from the transcript and the recording context.
 4. **`speakers.tsv`** — one row per speaker with the columns 代號 / 建議名字 / 依據 / 代表發言 / 確認名字.
    Fill in 確認名字 (`-` means 與會者, a generic participant). In a terminal the pipeline asks you to confirm
@@ -146,9 +147,20 @@ It works with the agy backend only; `--speakers --backend openrouter` prints
    and the file's path, then exits with code `3`; edit the file and run the same command again.
    Names never reach the summary until they are confirmed.
 
-A rerun reuses `colab_draft.json`, the `corrected_NNN.json` files and `speakers.tsv`, so it neither
-starts a VM nor calls agy again for work that is done. Delete `colab_draft.json` to redo the Colab step.
-The kept chunks are what make the rerun cheap, so the exit-3 stop does not clean up `audio_chunks/`.
+**Reruns.** A rerun reuses `colab_draft.json`, the `corrected_NNN.json` files and `speakers.tsv`, so it
+neither starts a VM nor calls agy again for work that is done. The exit-3 stop does not clean up
+`audio_chunks/`, and a successful run without `--keep-chunks` deletes only the chunk audio: the
+`corrected_NNN.json` files stay, so after renaming a speaker in `speakers.tsv` a rerun of the same
+command only rebuilds the transcript and the summary.
+
+Each `corrected_NNN.json`, and `speakers.tsv` through its sidecar `speakers.tsv.draft`, records which
+Colab draft it was made from. Delete `colab_draft.json` to redo the Colab step: the next run starts a VM,
+then corrects every chunk again and, because a new draft can number the voices differently, moves the
+old table to `speakers.tsv.bak` (replacing an older one), proposes names again and asks you to confirm
+them again (exit 3 when stdin is not a terminal). A `speakers.tsv` without its sidecar is treated the same
+way. If the audio no longer matches the cached draft (lengths differ by more than 2 s), the Colab step
+stops with an error naming both lengths and the run falls back to plain transcription; it never starts a
+VM by itself for that, so delete `colab_draft.json` if the audio really changed.
 
 **Fallback.** If the Colab step fails (no token, no GPU available, a job error), the pipeline prints
 `⚠ Colab 分人失敗（<reason>），改用一般 agy 轉錄。` and carries on with the plain agy transcription,
@@ -166,8 +178,9 @@ audio, so a one-hour meeting is on the order of 0.5 compute units. This is an es
 **Running from Claude Code.** Run the whole command in the background: the Colab step alone can exceed
 the 10-minute foreground limit of the Bash tool.
 
-With `--speakers` the transcript lines read `說話者A：…`, the summary attributes statements to speakers,
-and its footer ends with `+ speakers by Breeze-ASR-25 and pyannote on Colab`. With `--no-transcribe`
+With `--speakers` each transcript line reads `[hh:mm:ss] 名字：…` with the confirmed name (`-` shows as
+與會者), the summary attributes statements to speakers, and its footer ends with
+`+ speakers by Breeze-ASR-25 and pyannote on Colab`. With `--no-transcribe`
 the flag tells the summary step that the existing `full_transcript.txt` is a speaker transcript.
 
 ## Project Structure
@@ -203,11 +216,11 @@ recording_summary/
 1. **Concat** — Merges all source files into `combined.mp4`
 2. **Extract** — Pulls audio into `audio.m4a` via FFmpeg
 3. **Split** — Divides audio into `audio_chunks/chunk_NNN.m4a` files
-4. **Transcribe** — Sends each chunk to agy (or the API); caches results as `transcript_NNN.txt`
+4. **Transcribe** — Sends each chunk to agy (or the API); caches results as `transcript_NNN.txt`. With `--speakers`, instead: a Colab draft of the whole recording (`colab_draft.json`), an agy correction per chunk (`corrected_NNN.json`) and owner-confirmed names (`speakers.tsv`), falling back to the plain agy transcription if the Colab step fails — see 說話者標記 above
 5. **Merge** — Combines chunk transcripts into `full_transcript.txt`
 6. **Summarize** — Sends full transcript + context to agy (or the API); writes `summary.md`. With agy, a prompt over 100 KB is written to `summary_request.md` in the working directory and agy reads it from there
 
-Intermediate files are stored in the working directory. Audio chunks are deleted after transcription by default (use `--keep-chunks` to retain them). Use `--no-concat`, `--no-extract`, or `--no-transcribe` to resume a pipeline from a checkpoint.
+Intermediate files are stored in the working directory. Audio chunks are deleted after transcription by default (use `--keep-chunks` to retain them); after a `--speakers` run the `corrected_NNN.json` files in `audio_chunks/` are kept. Use `--no-concat`, `--no-extract`, or `--no-transcribe` to resume a pipeline from a checkpoint.
 
 ## Summary Output Format
 

@@ -123,8 +123,10 @@ class SpeakerPipelineTest(unittest.TestCase):
         # proposed names never reach the transcript before confirmation
         self.assertIn("speakers.tsv", self.out)
         self.confirm_tsv()
+        self.correct.reset_mock()
         out = self.run_flow(interactive=False)
         self.assertEqual(self.propose.call_count, 1)
+        self.assertEqual(self.correct.call_count, 0)    # corrections were cached before the stop
         self.assertIn("阿明老師：華德福學校。", out[0][1])
 
     def test_interactive_confirms_in_terminal(self):
@@ -147,6 +149,30 @@ class SpeakerPipelineTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.chunk_dir, "corrected_001.json")))
         self.assertFalse(out[1][1].startswith(UNCORRECTED_NOTE))
         self.assertIn("✗ 校正失敗，保留 Colab 草稿：agy 掛了", self.out)
+
+    def test_prose_only_reply_counts_as_failed_correction_and_is_not_cached(self):
+        self.prepare_confirmed()
+        self.correct.side_effect = None
+        self.correct.return_value = "抱歉，我無法處理這段音檔。"
+        out = self.run_flow()
+        for i in (0, 1):
+            self.assertTrue(out[i][1].startswith(UNCORRECTED_NOTE + "\n"))
+            self.assertFalse(os.path.exists(os.path.join(self.chunk_dir, f"corrected_{i:03d}.json")))
+        self.assertIn("✗ 校正失敗，保留 Colab 草稿：", self.out)
+        self.assertNotIn("✓", self.out)
+        self.correct.reset_mock()
+        self.run_flow()
+        self.assertEqual(self.correct.call_count, 2)    # not cached, so a rerun retries
+
+    def test_cache_write_failure_keeps_the_correction(self):
+        self.prepare_confirmed()
+        with mock.patch("recording_summary.speaker_pipeline.speakers.save_lines", side_effect=OSError("disk full")):
+            out = self.run_flow()
+        self.assertIn("阿明老師：華德福學校。", out[0][1])
+        self.assertFalse(out[0][1].startswith(UNCORRECTED_NOTE))
+        self.assertIn("警告", self.out)
+        self.assertIn("disk full", self.out)
+        self.assertNotIn("校正失敗", self.out)
 
     def test_single_speaker_recording(self):
         raw = {"meta": {}, "segments": RAW["segments"], "turns": []}

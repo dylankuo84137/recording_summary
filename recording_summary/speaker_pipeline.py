@@ -62,13 +62,19 @@ def _correct_chunks(chunks, parts, chunk_dir, context, source_langs, correct_mod
             reply = agy.correct_chunk(correct_model, chunk_index, start_sec, filepath,
                                       speakers.draft_text(draft_lines), context, source_langs)
             fixed = speakers.apply_corrections(draft_lines, reply)
-            speakers.save_lines(cache_file, fixed)
             done = sum(1 for l in fixed if l.corrected)
-            print(f"✓ ({len(fixed)} 行，{done} 行已校正)", flush=True)
-            results.append((fixed, False))
+            if not done:       # prose, a refusal or unparseable rows: nothing was corrected
+                raise ValueError("agy 的回覆裡沒有可用的校正行")
         except Exception as e:
             print(f"✗ 校正失敗，保留 Colab 草稿：{e}", flush=True)
             results.append((draft_lines, True))
+            continue
+        print(f"✓ ({len(fixed)} 行，{done} 行已校正)", flush=True)
+        try:
+            speakers.save_lines(cache_file, fixed)
+        except OSError as e:       # the correction itself is good; only the cache is lost
+            print(f"  警告：寫不了 {os.path.basename(cache_file)}（{e}），下次會重新校正", flush=True)
+        results.append((fixed, False))
     return results
 
 

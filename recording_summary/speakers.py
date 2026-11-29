@@ -20,6 +20,9 @@ TAB_RE = re.compile(TAB)
 CORRECTION_RE = re.compile(rf"^L(\d+)\s*(?:{TAB}|[|｜:：])?\s*(.*)$")
 ECHO_TIME_RE = re.compile(rf"^\[\d{{1,2}}:\d{{2}}:\d{{2}}\](?:{TAB}| )*")          # draft column agy sometimes echoes back
 ECHO_SPEAKER_RE = re.compile(rf"^說話者[A-Za-z0-9]+(?:(?:{TAB}| )+|\s*[：:]\s*|$)")  # ... and the speaker column
+# A row that belongs to another line although CORRECTION_RE cannot read its id: a malformed id
+# (fullwidth Ｌ, lowercase l) or a draft row echoed without its id. Never glued onto a line.
+ID_LIKE_RE = re.compile(rf"^(?:[Ｌl]\d+|\[\d{{1,2}}:\d{{2}}:\d{{2}}\](?:{TAB}| )*說話者[A-Za-z0-9]+)")
 TSV_HEADER = ["代號", "建議名字", "依據", "代表發言", "確認名字"]
 SAMPLE_COUNT = 3           # representative lines shown per speaker in speakers.tsv
 SAMPLE_CHARS = 40
@@ -112,6 +115,11 @@ def draft_text(lines: list[Line]) -> str:
     return "\n".join(f"{l.id}\t[{hms(l.start)}]\t說話者{l.speaker}\t{l.text}" for l in lines)
 
 
+def _strip_echo(text: str) -> str:
+    """Drop an echoed ``[hh:mm:ss]`` and ``說話者X`` column from the front of a reply text."""
+    return ECHO_SPEAKER_RE.sub("", ECHO_TIME_RE.sub("", text.strip(), count=1), count=1).strip()
+
+
 def _join(text: str, more: str) -> str:
     """Glue a wrapped row back on: a space between two ASCII words, nothing inside CJK text."""
     if text and text[-1].isascii() and not text[-1].isspace() and more[:1].isascii():
@@ -123,8 +131,9 @@ def apply_corrections(lines: list[Line], reply: str) -> list[Line]:
     """Apply agy's corrected texts by line id; unknown ids and empty texts keep the draft.
 
     A non-empty row without an id continues the row above it (agy sometimes wraps a long
-    line). A blank row, a code fence or a ``===`` marker ends that, so prose after the rows
-    is not glued onto the last line.
+    line), with any echoed time or speaker column dropped. A blank row, a code fence or a
+    ``===`` marker ends that, so prose after the rows is not glued onto the last line; a row
+    that looks like another line's (``ID_LIKE_RE``) is dropped and ends it too.
     """
     fixes: dict[str, str] = {}
     last = None
@@ -135,11 +144,13 @@ def apply_corrections(lines: list[Line], reply: str) -> list[Line]:
             continue
         m = CORRECTION_RE.match(row)
         if not m:
-            if last is not None:
-                fixes[last] = _join(fixes.get(last, ""), row)
+            if ID_LIKE_RE.match(row):
+                last = None            # rows after it belong to that line, not to ours
+            elif last is not None and (more := _strip_echo(row)):
+                fixes[last] = _join(fixes.get(last, ""), more)
             continue
         last = f"L{int(m.group(1)):04d}"
-        text = ECHO_SPEAKER_RE.sub("", ECHO_TIME_RE.sub("", m.group(2).strip(), count=1), count=1).strip()
+        text = _strip_echo(m.group(2))
         if text:
             fixes[last] = text
     return [replace(l, text=fixes[l.id], corrected=True) if l.id in fixes else replace(l) for l in lines]

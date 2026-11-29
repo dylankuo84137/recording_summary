@@ -96,6 +96,27 @@ class SpeakersTest(unittest.TestCase):
         self.assertEqual([l.text for l in out],
                          ["今天我們討論冬季螺旋的意象", "We talked about the winter spiral", "好的", "最後一句"])
 
+    def test_continuation_row_echoing_a_draft_row_is_dropped(self):                     # R19
+        lines = [Line("L0001", 0, 1, "A", "x"), Line("L0002", 2, 3, "A", "y")]
+        for echoed in ("[00:00:02]\t說話者A\t二", "[00:00:02]<TAB>說話者A<TAB>二", "[00:00:02] 說話者A：二"):
+            with self.subTest(echoed=echoed):
+                out = speakers.apply_corrections(lines, f"L0001\t一\n{echoed}")
+                self.assertEqual([l.text for l in out], ["一", "y"])
+
+    def test_continuation_row_with_a_malformed_id_is_dropped_and_ends_the_line(self):  # R19
+        lines = [Line("L0001", 0, 1, "A", "x"), Line("L0002", 2, 3, "A", "y")]
+        for bad in ("Ｌ0002", "l0002", "Ｌ０００２"):
+            with self.subTest(bad=bad):
+                out = speakers.apply_corrections(lines, f"L0001\t一\n{bad}\t二\n三")
+                self.assertEqual([l.text for l in out], ["一", "y"])   # 三 belonged to the bad row
+
+    def test_continuation_row_has_echoed_time_or_speaker_stripped(self):               # R19
+        lines = [Line("L0001", 0, 1, "A", "x")]
+        for more in ("說話者A\t討論", "說話者A：討論", "[00:00:01] 討論", "[00:00:01]\\t討論"):
+            with self.subTest(more=more):
+                out = speakers.apply_corrections(lines, f"L0001\t今天我們\n{more}")
+                self.assertEqual(out[0].text, "今天我們討論")
+
     def test_apply_corrections_does_not_continue_across_a_closing_fence(self):          # F3
         lines = [Line("L0001", 0, 1, "A", "x")]
         out = speakers.apply_corrections(lines, "```\nL0001\t一\n```\n希望有幫助")

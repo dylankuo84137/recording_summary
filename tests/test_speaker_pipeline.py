@@ -249,6 +249,7 @@ class SpeakerPipelineTest(unittest.TestCase):
         self.assertEqual([r.letter for r in speakers.read_rows(self.tsv)], ["A", "B"])
         self.assertEqual([r.confirmed for r in speakers.read_rows(self.tsv)], ["", ""])
         self.assertEqual([r.confirmed for r in speakers.read_rows(self.tsv + ".bak")], ["阿明老師"])
+        self.assertIn("少了這次出現的說話者", self.out)
 
     def test_propose_failure_still_writes_tsv_with_empty_suggestions(self):
         self.propose.side_effect = RuntimeError("agy down")
@@ -300,6 +301,7 @@ class SpeakerPipelineTest(unittest.TestCase):
                          ["阿明老師", "雅婷老師", "建宏老師"])
         self.assertEqual(self.sidecar(), speakers.draft_id(redone))
         self.assertIn("speakers.tsv.bak", self.out)
+        self.assertIn("不是這份 Colab 草稿的名單", self.out)
         draft, lines = speakers.load_lines(os.path.join(self.chunk_dir, "corrected_000.json"))
         self.assertEqual((draft, [l.speaker for l in lines]), (speakers.draft_id(redone), ["A", "A", "B"]))
 

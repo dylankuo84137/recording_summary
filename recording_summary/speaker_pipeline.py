@@ -105,15 +105,14 @@ def _tsv_draft(path):
         return None
 
 
-def _set_aside(path):
+def _set_aside(path, why):
     """Move a stale speakers.tsv to speakers.tsv.bak (replacing an older one); never delete it."""
     bak = path + ".bak"
     try:
         os.replace(path, bak)
     except OSError as e:
         raise colab.ColabError(f"無法把舊的 {SPEAKERS_TSV} 移到 {os.path.basename(bak)}：{e}") from None
-    print(f"  警告：{SPEAKERS_TSV} 不是這份 Colab 草稿的名單，已移到 {bak}，重新提出名單並請再確認一次",
-          flush=True)
+    print(f"  警告：{SPEAKERS_TSV} {why}，已移到 {bak}；重新提出名單，請再確認一次", flush=True)
 
 
 def _write_tsv(path, all_lines, proposals, draft):
@@ -131,12 +130,12 @@ def _write_tsv(path, all_lines, proposals, draft):
 
 def _confirmed_names(work_dir, all_lines, context, names_model, interactive, draft):
     path = os.path.join(work_dir, SPEAKERS_TSV)
-    current = (os.path.exists(path) and _tsv_draft(path) == draft and _tsv_covers(path, all_lines))
-    if not current:
-        # missing; from another draft (or no sidecar); or an earlier run saw fewer speakers:
-        # set the old table aside, propose again and ask again
-        if os.path.exists(path):
-            _set_aside(path)
+    if os.path.exists(path):
+        if _tsv_draft(path) != draft:          # a redone draft, or a table without its sidecar
+            _set_aside(path, "不是這份 Colab 草稿的名單")
+        elif not _tsv_covers(path, all_lines):  # unreadable, or an earlier run saw fewer speakers
+            _set_aside(path, "讀不了或少了這次出現的說話者")
+    if not os.path.exists(path):               # propose again and ask again
         try:
             proposals = speakers.parse_proposals(
                 agy.propose_speaker_names(names_model, speakers.format_segment(all_lines, {}), context, work_dir))

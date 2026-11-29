@@ -106,6 +106,8 @@ python3 recording_to_summary.py /path/to/recordings --no-transcribe
 | `--source-lang` | `English,Traditional Chinese` | Languages spoken in the audio |
 | `--summary-lang` | `Traditional Chinese` | Output language for the summary |
 | `--timestamps` | off | Annotate audio timestamps in the Detailed Breakdown |
+| `--speakers` | off | Label who said what (Colab GPU + agy; agy backend only) — see 說話者標記 below |
+| `--colab-gpu` | `T4` | GPU for the `--speakers` Colab step: `T4`, `L4` or `A100` |
 | `--output` | `summary.md` | Output filename for the summary (written to `video_dir`, next to the source files) |
 | `--work-dir` | `video_dir` | Working directory for intermediate files (the summary is not affected) |
 | `--keep-chunks` | off | Keep intermediate audio chunk files after completion |
@@ -118,6 +120,55 @@ python3 recording_to_summary.py /path/to/recordings --no-transcribe
 **Video:** `.mp4`, `.mov`, `.mkv`, `.avi`, `.m4v`, `.mts`, `.ts`
 
 **Audio:** `.m4a`, `.mp3`, `.wav`, `.aac`, `.flac`, `.ogg`, `.opus`, `.wma`
+
+## 說話者標記（--speakers）
+
+`--speakers` is an opt-in mode that labels who said what. Without the flag nothing changes.
+It works with the agy backend only; `--speakers --backend openrouter` prints
+`ERROR: --speakers 目前只支援 agy 後端。` and exits with code 1.
+
+**Prerequisites**
+
+- The `colab` CLI installed and signed in to the Google account whose compute units pay for the VM.
+- A Hugging Face token in `~/.cache/huggingface/token` (override the path with `HF_TOKEN_FILE`), from an
+  account that has accepted the terms of `pyannote/speaker-diarization-community-1`.
+
+**Flow**
+
+1. **Colab draft** — one Colab GPU VM runs Breeze-ASR-25 (transcription) and pyannote (diarization)
+   over the whole recording. The result is cached as `colab_draft.json`.
+2. **agy correction** — each audio chunk's draft is corrected by agy against the audio itself; results
+   are cached as `audio_chunks/corrected_NNN.json`.
+3. **Name proposals** — agy proposes a name for each speaker from the transcript and the recording context.
+4. **`speakers.tsv`** — one row per speaker with the columns 代號 / 建議名字 / 依據 / 代表發言 / 確認名字.
+   Fill in 確認名字 (`-` means 與會者, a generic participant). In a terminal the pipeline asks you to confirm
+   right there. When stdin is not a terminal it prints `請確認 speakers.tsv 的名字後用同一個指令重跑`
+   and the file's path, then exits with code `3`; edit the file and run the same command again.
+   Names never reach the summary until they are confirmed.
+
+A rerun reuses `colab_draft.json`, the `corrected_NNN.json` files and `speakers.tsv`, so it neither
+starts a VM nor calls agy again for work that is done. Delete `colab_draft.json` to redo the Colab step.
+The kept chunks are what make the rerun cheap, so the exit-3 stop does not clean up `audio_chunks/`.
+
+**Fallback.** If the Colab step fails (no token, no GPU available, a job error), the pipeline prints
+`⚠ Colab 分人失敗（<reason>），改用一般 agy 轉錄。` and carries on with the plain agy transcription,
+without speaker labels. The summary and its footer then do not mention speakers.
+
+**VM safety.** A VM left running burns compute units, so the tool keeps a record of the VMs it
+started in `~/.local/state/recording_summary/` (override with `RECORDING_SUMMARY_STATE`; never on NFS)
+and releases them on every way out. Only VMs this tool started are ever released — a VM you opened in the
+browser is left alone. A VM left behind by a killed run is released at the start of the next one.
+Run one `--speakers` job at a time. To check, use `colab usage` and `colab sessions`.
+
+**Cost.** Roughly 3 minutes of fixed overhead plus about 2.6 minutes of T4 time per 10 minutes of
+audio, so a one-hour meeting is on the order of 0.5 compute units. This is an estimate, not a quote.
+
+**Running from Claude Code.** Run the whole command in the background: the Colab step alone can exceed
+the 10-minute foreground limit of the Bash tool.
+
+With `--speakers` the transcript lines read `說話者A：…`, the summary attributes statements to speakers,
+and its footer ends with `+ speakers by Breeze-ASR-25 and pyannote on Colab`. With `--no-transcribe`
+the flag tells the summary step that the existing `full_transcript.txt` is a speaker transcript.
 
 ## Project Structure
 
@@ -132,11 +183,18 @@ recording_summary/
     ├── pipeline.py           # FFmpeg-based media processing
     ├── agy.py                # Antigravity CLI (agy) backend — default
     ├── api.py                # OpenRouter API client — fallback; shared chunk caching
+    ├── speakers.py           # --speakers: draft lines, speaker labels, speakers.tsv
+    ├── speaker_pipeline.py   # --speakers: correction per chunk, name proposals, confirmation
+    ├── colab.py              # --speakers: Colab VM lifecycle (draft, claim, release)
+    ├── colab_job.py          # --speakers: script that runs on the Colab VM
+    ├── colab_assignments.py  # --speakers: list/unassign helper under the colab CLI's Python
     ├── prompts.py            # Prompt template loader
     ├── gdoc.py               # Summary markdown → Google Docs converter
     ├── gdoc_sync.py          # Google Docs → summary markdown (reverse sync)
     └── prompts/
         ├── transcribe.yaml   # Transcription prompt template
+        ├── correct.yaml      # --speakers: per-chunk correction prompt
+        ├── name_speakers.yaml  # --speakers: speaker name proposal prompt
         └── summary.yaml      # Summary structure template
 ```
 

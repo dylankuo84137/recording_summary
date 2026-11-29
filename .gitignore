@@ -13,6 +13,9 @@ combined.mp4
 audio.m4a
 audio_chunks/
 full_transcript.txt
+colab_draft.json
+speakers.tsv
+speaker_names_request.md
 summary_request.md
 summary.md
 *.filelist.txt

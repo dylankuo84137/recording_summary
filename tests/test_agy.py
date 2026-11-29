@@ -156,7 +156,7 @@ class SpeakerPromptsTest(unittest.TestCase):
         self.assertIn("20:00", text)
         self.assertIn("L0007\t[00:20:01]\t說話者B\t好", text)
         self.assertIn("L0001<TAB>校正後文字", text)
-        for rule in ("不要時間", "不要說話者", "程式碼區塊", "不要翻譯"):
+        for rule in ("不要時間", "不要說話者", "程式碼區塊", "不要翻譯", "每個編號的文字寫在同一行，不要換行"):
             self.assertIn(rule, text)
 
     def test_propose_names_is_text_only_and_short_input_goes_inline(self):
